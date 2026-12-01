@@ -116,3 +116,13 @@ def test_full_api_auth_settings_events_export_logs():
         logs_r = client.get("/api/logs?limit=50", headers=ah)
         assert logs_r.status_code == 200
         assert "logs" in logs_r.json()
+
+        # 10. Auto-Update endpoints & RBAC
+        ver_r = client.get("/api/system/version")
+        assert ver_r.status_code == 200
+        assert ver_r.json()["version_display"].startswith("v")
+
+        chk_r = client.get("/api/system/check-update", headers=ah)
+        assert chk_r.status_code == 200
+        assert "current_version" in chk_r.json()
+        assert client.post("/api/system/apply-update", headers=vh).status_code == 403

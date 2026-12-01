@@ -104,6 +104,14 @@ def test_e2e_dashboard_full_flow(live_server_url):
 
             page.wait_for_selector("#appShell:not(.hidden)", timeout=8000)
             assert "Headless ON" in page.locator("#navHeadlessBadge").inner_text()
+            assert page.locator("#btnVersionUpdate").is_visible()
+
+            # 1b. Valida modal de Auto-Update clicando no botão de versão na página inicial
+            page.click("#btnVersionUpdate")
+            page.wait_for_selector("#modalUpdate:not(.hidden)", timeout=6000)
+            assert "v1." in page.locator("#updLocalVersion").inner_text()
+            page.locator("#modalUpdate button:has-text('Fechar')").click()
+            page.wait_for_selector("#modalUpdate", state="hidden", timeout=4000)
 
             # 2. Valida ausência de sobreposição nos botões da Navbar
             nav_boxes = page.locator(".nav-tab").evaluate_all(

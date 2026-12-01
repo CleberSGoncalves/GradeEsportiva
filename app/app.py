@@ -55,6 +55,10 @@ from app.collectors.orchestrator import (
 from app.site_learner import learn_site
 from app.scheduler_service import start_scheduler, stop_scheduler, reconfigure_scheduler, get_scheduler_status
 from app.log_manager import setup_logging, get_logger, read_logs, clear_logs
+from app.updater import (
+    get_local_version_info, check_for_updates, apply_update,
+    trigger_service_restart_async, get_github_token, set_github_token, get_github_token_masked,
+)
 
 BRT = ZoneInfo(TIMEZONE_NAME)
 setup_logging()
@@ -235,15 +239,42 @@ class UserUpdateRequest(BaseModel):
 
 @app.get("/api/health")
 def api_health():
-    info = load_version_info()
+    info = get_local_version_info()
     return {
         "status": "ok",
         "service": "GradeEsportiva",
         "version": info.get("version", APP_VERSION),
+        "version_display": info.get("version_display", f"v{APP_VERSION}"),
+        "commit_sha": info.get("commit_sha", "local"),
         "port": PORT,
         "timestamp": datetime.now(BRT).isoformat(),
         "scheduler": get_scheduler_status(),
     }
+
+
+@app.get("/api/system/version")
+def api_system_version():
+    return {"success": True, **get_local_version_info()}
+
+
+@app.get("/api/system/check-update")
+def api_system_check_update(user: Dict[str, Any] = Depends(get_current_user)):
+    return check_for_updates()
+
+
+@app.post("/api/system/apply-update")
+def api_system_apply_update(user: Dict[str, Any] = Depends(require_admin)):
+    res = apply_update()
+    if not res.get("success"):
+        raise HTTPException(status_code=500, detail=res.get("error", "Falha ao aplicar atualização."))
+    logger.info(f"Atualização disparada via Dashboard por {user['username']}: {res.get('message')}")
+    try:
+        trigger_service_restart_async()
+        res["restarting"] = True
+    except Exception as exc:
+        logger.warning(f"Não foi possível agendar reinício automático: {exc}")
+        res["restarting"] = False
+    return res
 
 
 # --- Autenticação ---
@@ -285,7 +316,7 @@ def api_me(user: Dict[str, Any] = Depends(get_current_user)):
             "role": user["role"],
             "auth_type": user.get("auth_type", "local"),
         },
-        "version": load_version_info(),
+        "version": get_local_version_info(),
     }
 
 
@@ -926,6 +957,8 @@ def api_get_settings(user: Dict[str, Any] = Depends(get_current_user)):
         "secrets": {
             "youtube_configured": bool(yt_key),
             "youtube_api_key_masked": mask_secret(yt_key),
+            "github_configured": bool(get_github_token()),
+            "github_token_masked": get_github_token_masked(),
             "gemini": get_ai_usage_summary(),
         },
         "scheduler": get_scheduler_status(),
@@ -938,6 +971,8 @@ def api_update_settings(body: Dict[str, Any], user: Dict[str, Any] = Depends(req
         set_youtube_api_key(body.pop("youtube_api_key"))
     if "gemini_api_key" in body:
         set_gemini_key(body.pop("gemini_api_key"))
+    if "github_token" in body:
+        set_github_token(body.pop("github_token"))
 
     updated = update_settings(body)
     reconfigure_scheduler()
@@ -952,6 +987,8 @@ def api_update_settings(body: Dict[str, Any], user: Dict[str, Any] = Depends(req
         "secrets": {
             "youtube_configured": bool(get_youtube_api_key()),
             "youtube_api_key_masked": mask_secret(get_youtube_api_key()),
+            "github_configured": bool(get_github_token()),
+            "github_token_masked": get_github_token_masked(),
             "gemini": get_ai_usage_summary(),
         },
     }

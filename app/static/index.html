@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Central de Grade Esportiva — IBOPE Repucom</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=1.0.0">
+  <link rel="stylesheet" href="/static/css/style.css?v=1.0.1">
 </head>
 <body>
 
@@ -51,7 +51,7 @@
         <div class="brand-icon">📡</div>
         <div>
           <span class="brand-title">Grade Esportiva</span>
-          <span class="brand-sub">IBOPE Repucom • v1.0</span>
+          <span class="brand-sub" id="brandVersionSub">IBOPE Repucom • v1.0.1</span>
         </div>
       </div>
 
@@ -65,6 +65,9 @@
       <div class="nav-right">
         <span id="navHeadlessBadge" class="status-pill green" title="Modo do navegador para scraping">🕵️ Headless ON</span>
         <span id="navScheduleBadge" class="status-pill blue" title="Próxima coleta automática">⏰ 09:00 BRT</span>
+        <button id="btnVersionUpdate" class="version-update-btn" title="Verificar e aplicar atualizações via GitHub">
+          <span>🔄</span><span id="navVersionText">v1.0.1</span>
+        </button>
         <div class="user-pill">
           <span id="navUserName">Usuário</span>
           <span id="navUserRole" class="role-tag">ADMIN</span>
@@ -552,6 +555,14 @@
                 Consumo mensal IA: 0 chamadas • 0 tokens • US$ 0.00 (R$ 0,00)
               </div>
 
+              <hr style="border:none; border-top:1px solid var(--border-color); margin:16px 0;">
+
+              <div class="form-group">
+                <label for="cfgGithubToken">GitHub Personal Access Token (opcional — para Auto-Update de repositório privado)</label>
+                <input type="password" id="cfgGithubToken" placeholder="ghp_... (opcional se repositório for público ou na mesma máquina do Monitor_Servicos)">
+                <span id="ghTokenStatus" style="font-size:11.5px; color:var(--text-muted);"></span>
+              </div>
+
               <button id="btnSaveApis" class="btn btn-primary">💾 Salvar Chaves de API</button>
             </div>
 
@@ -777,9 +788,53 @@
     </div>
   </div>
 
+  <!-- MODAL: AUTO-UPDATE VIA GITHUB -->
+  <div id="modalUpdate" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>🔄 Atualização do Sistema (GitHub Auto-Update)</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalUpdate')">✕</button>
+      </div>
+
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px;">
+        <div class="card" style="margin:0; padding:12px;">
+          <div style="font-size:11px; color:var(--text-muted); text-transform:uppercase;">Versão Instalada</div>
+          <div style="font-size:18px; font-weight:800; color:#fff; margin-top:2px;" id="updLocalVersion">v1.0.1</div>
+          <div style="font-size:11.5px; color:var(--text-muted);">Commit: <code id="updLocalSha">-</code></div>
+        </div>
+        <div class="card" style="margin:0; padding:12px;">
+          <div style="font-size:11px; color:var(--text-muted); text-transform:uppercase;">Mais Recente no GitHub</div>
+          <div style="font-size:18px; font-weight:800; color:#34d399; margin-top:2px;" id="updRemoteVersion">Verificando...</div>
+          <div style="font-size:11.5px; color:var(--text-muted);">Commit: <code id="updRemoteSha">-</code></div>
+        </div>
+      </div>
+
+      <div id="updStatusBanner" class="card" style="margin:0 0 12px; padding:12px; font-size:12.5px; color:var(--text-secondary);">
+        Consultando repositório oficial <code>CleberSGoncalves/GradeEsportiva</code>...
+      </div>
+
+      <div style="font-size:11.5px; color:var(--text-muted); background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.25); border-radius:8px; padding:9px 12px; margin-bottom:14px;">
+        🛡️ <strong>Preservação Garantida:</strong> Seu banco de dados (<code>grade_esportiva.db</code>), configurações do Active Directory, fontes aprendidas, chaves de API e logs nunca são sobrescritos durante a atualização.
+      </div>
+
+      <div id="updProgressArea" class="hidden" style="margin-bottom:12px;">
+        <div style="font-size:12.5px; color:#93c5fd;" id="updProgressText">⏳ Baixando e aplicando nova versão...</div>
+        <div class="progress-bar-track"><div id="updProgressFill" class="progress-bar-fill" style="width:35%"></div></div>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <button id="btnRecheckUpdate" class="btn btn-ghost">🔍 Verificar Novamente</button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-ghost" onclick="closeModal('modalUpdate')">Fechar</button>
+          <button id="btnApplyUpdate" class="btn btn-success hidden">🚀 Atualizar para Nova Versão</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- TOASTS -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/app.js?v=1.0.0"></script>
+  <script src="/static/js/app.js?v=1.0.1"></script>
 </body>
 </html>

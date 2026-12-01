@@ -162,6 +162,111 @@ function enterApp() {
     refreshDashboard();
     loadSources();
   });
+  checkSystemUpdates(true);
+}
+
+// --- Auto-Update via GitHub ---
+async function checkSystemUpdates(silent = false) {
+  const btn = document.getElementById("btnVersionUpdate");
+  const verTxt = document.getElementById("navVersionText");
+  const subTxt = document.getElementById("brandVersionSub");
+  const banner = document.getElementById("updStatusBanner");
+  const applyBtn = document.getElementById("btnApplyUpdate");
+
+  if (!silent && banner) {
+    banner.innerHTML = `⏳ Consultando repositório <code>CleberSGoncalves/GradeEsportiva</code> no GitHub...`;
+  }
+
+  try {
+    const res = await apiFetch("/api/system/check-update");
+    const curVer = res.current_version || "v1.0.1";
+    const remVer = res.remote_version || curVer;
+    if (verTxt) verTxt.textContent = res.has_update ? `${curVer} → ${remVer}` : curVer;
+    if (subTxt) subTxt.textContent = `IBOPE Repucom • ${curVer}`;
+
+    if (btn) {
+      btn.classList.toggle("has-update", !!res.has_update);
+      if (res.has_update) {
+        btn.innerHTML = `<span class="update-dot"></span><span>⬆ ${esc(remVer)} disponível</span>`;
+      } else {
+        btn.innerHTML = `<span>🔄</span><span id="navVersionText">${esc(curVer)}</span>`;
+      }
+    }
+
+    document.getElementById("updLocalVersion").textContent = curVer;
+    document.getElementById("updLocalSha").textContent = res.local_commit || "local";
+    document.getElementById("updRemoteVersion").textContent = res.offline_mode ? "Offline / Local" : remVer;
+    document.getElementById("updRemoteSha").textContent = res.remote_commit || "-";
+
+    const isAdmin = STATE.user?.role === "admin";
+    if (res.offline_mode) {
+      banner.innerHTML = `ℹ️ <strong>Modo Local:</strong> ${esc(res.note || "Sem acesso ao GitHub no momento.")}<br><span style="color:var(--text-muted);">${esc(res.commit_message || "")}</span>`;
+      applyBtn.classList.add("hidden");
+    } else if (res.has_update) {
+      banner.innerHTML = `🎉 <strong>Nova versão disponível no GitHub!</strong><br>Último commit: <em>"${esc(res.commit_message || "Melhorias")}"</em> ${res.commit_author ? `por ${esc(res.commit_author)}` : ""}`;
+      applyBtn.classList.toggle("hidden", !isAdmin);
+      if (!silent) showToast(`Nova versão ${remVer} disponível no GitHub!`, "success");
+    } else {
+      banner.innerHTML = `✅ <strong>Sistema 100% atualizado!</strong> Você já está na versão mais recente publicada.<br><span style="color:var(--text-muted);">Último commit: "${esc(res.commit_message || "-")}"</span>`;
+      // Permite ao admin forçar sincronização se quiser
+      applyBtn.classList.toggle("hidden", !isAdmin);
+      applyBtn.textContent = "🔄 Re-sincronizar do GitHub";
+    }
+    if (res.has_update && isAdmin) {
+      applyBtn.textContent = "🚀 Atualizar para Nova Versão";
+    }
+  } catch (err) {
+    if (!silent) {
+      if (banner) banner.textContent = `⚠️ Erro ao verificar atualizações: ${err.message}`;
+      showToast(`Erro ao verificar atualização: ${err.message}`, "warning");
+    }
+  }
+}
+
+async function applySystemUpdate() {
+  if (!confirm("Aplicar atualização do GitHub agora? O serviço será reiniciado automaticamente por alguns segundos.")) return;
+  const applyBtn = document.getElementById("btnApplyUpdate");
+  const progArea = document.getElementById("updProgressArea");
+  const progText = document.getElementById("updProgressText");
+  const progFill = document.getElementById("updProgressFill");
+
+  applyBtn.disabled = true;
+  progArea.classList.remove("hidden");
+  progFill.style.width = "35%";
+  progText.textContent = "⏳ Baixando arquivos atualizados do GitHub (preservando banco e configurações)...";
+
+  try {
+    const res = await apiFetch("/api/system/apply-update", { method: "POST" });
+    progFill.style.width = "75%";
+    progText.textContent = `✅ ${res.message || "Arquivos atualizados!"} Reiniciando serviço Windows...`;
+    showToast(res.message || "Atualização aplicada! Aguardando reinício do serviço...", "success");
+
+    // Aguarda serviço reiniciar e recarrega automaticamente
+    let attempts = 0;
+    const waitReboot = setInterval(async () => {
+      attempts++;
+      try {
+        const h = await fetch("/api/health", { cache: "no-store" });
+        if (h.ok && attempts >= 2) {
+          clearInterval(waitReboot);
+          progFill.style.width = "100%";
+          progText.textContent = "🎉 Serviço reiniciado com sucesso! Recarregando página...";
+          setTimeout(() => window.location.reload(), 800);
+        }
+      } catch (_) {
+        progText.textContent = `🔄 Aguardando serviço voltar na porta 8095 (${attempts})...`;
+      }
+      if (attempts > 25) {
+        clearInterval(waitReboot);
+        progText.textContent = "⚠️ Recarregue a página manualmente em instantes.";
+        applyBtn.disabled = false;
+      }
+    }, 1500);
+  } catch (err) {
+    progArea.classList.add("hidden");
+    applyBtn.disabled = false;
+    showToast(`Falha ao aplicar atualização: ${err.message}`, "error");
+  }
 }
 
 // --- Navegação de Abas ---
@@ -1070,6 +1175,15 @@ async function loadSettingsAll() {
       ? "✅ Chave YouTube configurada e protegida."
       : "⚠️ Nenhuma chave YouTube configurada ainda.";
 
+    const ghInput = document.getElementById("cfgGithubToken");
+    const ghStatus = document.getElementById("ghTokenStatus");
+    if (ghInput) ghInput.value = res.secrets?.github_token_masked || "";
+    if (ghStatus) {
+      ghStatus.textContent = res.secrets?.github_configured
+        ? "✅ Token GitHub configurado para Auto-Update."
+        : "ℹ️ Opcional para repositórios públicos.";
+    }
+
     document.getElementById("cfgGeminiEnabled").checked = !!s.gemini_enabled;
     document.getElementById("cfgGeminiModel").value = s.gemini_model || "gemini-2.5-flash";
     const g = res.secrets?.gemini || {};
@@ -1306,10 +1420,19 @@ document.addEventListener("DOMContentLoaded", () => {
     saveSettingsBlock({
       youtube_api_key: document.getElementById("cfgYoutubeKey").value.trim(),
       gemini_api_key: document.getElementById("cfgGeminiKey").value.trim(),
+      github_token: (document.getElementById("cfgGithubToken")?.value || "").trim(),
       gemini_enabled: document.getElementById("cfgGeminiEnabled").checked,
       gemini_model: document.getElementById("cfgGeminiModel").value,
     }, "Chaves de API salvas com segurança!");
   });
+
+  // Auto-Update modal
+  document.getElementById("btnVersionUpdate").addEventListener("click", () => {
+    openModal("modalUpdate");
+    checkSystemUpdates(false);
+  });
+  document.getElementById("btnRecheckUpdate").addEventListener("click", () => checkSystemUpdates(false));
+  document.getElementById("btnApplyUpdate").addEventListener("click", applySystemUpdate);
 
   document.getElementById("btnTestYoutube").addEventListener("click", async () => {
     try {

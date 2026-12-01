@@ -13,6 +13,9 @@ app/data/ldap_config.json
 app/data/secrets.json
 app/data/exports/
 app/logs/*.log*
+github_token.txt
+temp_update.zip
+temp_update_extracted/
 *.xlsx
 *.bak
 .DS_Store
