@@ -288,8 +288,13 @@ def parse_match_title(title: str) -> Tuple[str, str, str]:
 
     home, away = "", ""
     if match_seg:
-        # Remove prefixos tipo "AO VIVO:" ou "JOGO 1:"
-        match_seg = re.sub(r"^(?:ao\s+vivo|live|transmiss[aã]o|jogo\s*\d*)\s*[:\-]\s*", "", match_seg, flags=re.IGNORECASE).strip()
+        # Remove prefixos tipo "AO VIVO:", "JOGO COMPLETO:", "EVENTO COMPLETO:"
+        match_seg = re.sub(
+            r"^(?:ao\s+vivo|live|transmiss[aã]o(?:\s+completa)?|jogo\s+completo|evento\s+completo|partida\s+completa|jogo\s*\d*)\s*[:\-]\s*",
+            "",
+            match_seg,
+            flags=re.IGNORECASE,
+        ).strip()
         parts = MATCH_SPLIT_RE.split(match_seg, maxsplit=1)
         if len(parts) == 2:
             home = _clean_team_name(parts[0])

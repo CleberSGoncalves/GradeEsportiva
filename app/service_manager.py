@@ -46,7 +46,7 @@ def get_running_service_pid() -> Optional[int]:
             pid = int(PID_FILE.read_text(encoding="utf-8").strip())
             res = subprocess.run(
                 f'tasklist /FI "PID eq {pid}" /NH',
-                shell=True, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS,
+                shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS,
             )
             if str(pid) in res.stdout:
                 return pid
@@ -56,7 +56,7 @@ def get_running_service_pid() -> Optional[int]:
     try:
         out = subprocess.check_output(
             f'netstat -ano | findstr ":{PORT}"',
-            shell=True, text=True, creationflags=SUBPROCESS_FLAGS,
+            shell=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS,
         )
         for line in out.splitlines():
             parts = line.strip().split()
@@ -73,7 +73,7 @@ def is_port_listening(port: int = PORT) -> bool:
     try:
         out = subprocess.check_output(
             f'netstat -ano | findstr ":{port}"',
-            shell=True, text=True, creationflags=SUBPROCESS_FLAGS,
+            shell=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS,
         )
         return "LISTENING" in out
     except Exception:
@@ -81,6 +81,7 @@ def is_port_listening(port: int = PORT) -> bool:
 
 
 def get_service_status() -> Dict[str, Any]:
+    import json
     pid = get_running_service_pid()
     listening = pid is not None and is_port_listening(PORT)
     api_online = False
@@ -88,13 +89,18 @@ def get_service_status() -> Dict[str, Any]:
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/health", headers={"User-Agent": "GradeWatchdog/1.0"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                api_online = (resp.status == 200)
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    api_online = (payload.get("service") == "GradeEsportiva")
         except Exception:
             api_online = False
 
     task_installed = False
     try:
-        r = subprocess.run(f'schtasks /Query /TN "{TASK_NAME}"', shell=True, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+        r = subprocess.run(
+            f'schtasks /Query /TN "{TASK_NAME}"',
+            shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS,
+        )
         task_installed = (r.returncode == 0)
     except Exception:
         pass
@@ -126,8 +132,8 @@ def install_windows_tasks() -> bool:
         f'/SC MINUTE /MO 5 /RL HIGHEST /F'
     )
 
-    r1 = subprocess.run(cmd_main, shell=True, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
-    r2 = subprocess.run(cmd_wd, shell=True, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+    r1 = subprocess.run(cmd_main, shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS)
+    r2 = subprocess.run(cmd_wd, shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS)
 
     if r1.returncode == 0:
         print(f"[OK] Tarefa principal '{TASK_NAME}' instalada (auto-início no logon).")
@@ -145,7 +151,7 @@ def install_windows_tasks() -> bool:
 def uninstall_windows_tasks() -> None:
     stop_service()
     for tname in (TASK_NAME, WATCHDOG_TASK_NAME):
-        res = subprocess.run(f'schtasks /Delete /TN "{tname}" /F', shell=True, capture_output=True, text=True, creationflags=SUBPROCESS_FLAGS)
+        res = subprocess.run(f'schtasks /Delete /TN "{tname}" /F', shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS)
         if res.returncode == 0:
             print(f"[OK] Tarefa '{tname}' removida.")
         else:

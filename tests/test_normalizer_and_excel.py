@@ -53,6 +53,11 @@ def test_parse_youtube_title_and_broadcaster_aliases():
     assert away == "Palmeiras"
     assert "Brasileirão" in comp
 
+    h2, a2, c2 = parse_match_title("JOGO COMPLETO: ESPANYOL X GETAFE | LALIGA 26/27 | 14ª RODADA")
+    assert h2 == "ESPANYOL"
+    assert a2 == "GETAFE"
+    assert "LALIGA" in c2
+
     assert normalize_broadcaster("Star+") == "Disney+"
     assert normalize_broadcaster("SporTV 1") == "SporTV"
     assert normalize_broadcaster("CazeTV") == "CazéTV"

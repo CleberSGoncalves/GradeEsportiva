@@ -109,11 +109,20 @@ DEFAULT_BROADCASTER_ALIASES: List[Dict[str, str]] = [
 ]
 
 DEFAULT_YOUTUBE_CHANNELS: List[Dict[str, Any]] = [
-    {"channel_id": "UC4j1m_vL4qG_qfUu_5iRk4A", "name": "CazéTV", "broadcaster": "CazéTV", "default_prefix": "FUT", "is_active": 1},
-    {"channel_id": "UC3VzGZ5O6P8_mB_S2u4B9qQ", "name": "Canal GOAT", "broadcaster": "Canal GOAT", "default_prefix": "FUT", "is_active": 1},
-    {"channel_id": "UCDz2vJq4v9_P-Kx7S7kQeUg", "name": "LNF TV", "broadcaster": "LNF TV", "default_prefix": "FSA", "is_active": 1},
-    {"channel_id": "UCn-wQh7HhI6WvE4G3pL4YvA", "name": "NBB Oficial", "broadcaster": "YouTube NBB", "default_prefix": "BAS", "is_active": 1},
+    {"channel_id": "UCZiYbVptd3PVPf4f6eR6UaQ", "name": "CazéTV", "broadcaster": "CazéTV", "default_prefix": "FUT", "is_active": 1},
+    {"channel_id": "UC_oToDrJ6uca7d1dFVBmLtg", "name": "Canal GOAT", "broadcaster": "Canal GOAT", "default_prefix": "FUT", "is_active": 1},
+    {"channel_id": "UCBDt7m7iQrrz6PMFWfV5tGQ", "name": "LNF TV", "broadcaster": "LNF TV", "default_prefix": "FSA", "is_active": 1},
+    {"channel_id": "UChEKXfUm_mYBmzeJHI8kMYg", "name": "NBB CAIXA (Oficial)", "broadcaster": "YouTube NBB", "default_prefix": "BAS", "is_active": 1},
+    {"channel_id": "UCrkRKvn30Y7tzuyOBduzKXA", "name": "Stock Car Pro Series", "broadcaster": "YouTube Stock Car", "default_prefix": "AUT", "is_active": 1},
+    {"channel_id": "UCas3I6sh_-cf6O2fI1FO9vQ", "name": "Canal Vôlei Brasil (CBV)", "broadcaster": "Canal Vôlei Brasil", "default_prefix": "VOL", "is_active": 1},
 ]
+
+LEGACY_PLACEHOLDER_CHANNEL_IDS = {
+    "UC4j1m_vL4qG_qfUu_5iRk4A": "UCZiYbVptd3PVPf4f6eR6UaQ",
+    "UC3VzGZ5O6P8_mB_S2u4B9qQ": "UC_oToDrJ6uca7d1dFVBmLtg",
+    "UCDz2vJq4v9_P-Kx7S7kQeUg": "UCBDt7m7iQrrz6PMFWfV5tGQ",
+    "UCn-wQh7HhI6WvE4G3pL4YvA": "UChEKXfUm_mYBmzeJHI8kMYg",
+}
 
 DEFAULT_SOURCES: List[Dict[str, Any]] = [
     {
@@ -371,6 +380,14 @@ def init_database() -> None:
                 (a["alias"].lower(), a["canonical"]),
             )
 
+        # Migração automática de Channel IDs placeholder do Blueprint para os IDs oficiais reais
+        for old_cid, real_cid in LEGACY_PLACEHOLDER_CHANNEL_IDS.items():
+            has_real = cur.execute("SELECT id FROM youtube_channels WHERE channel_id = ?", (real_cid,)).fetchone()
+            if has_real:
+                cur.execute("DELETE FROM youtube_channels WHERE channel_id = ?", (old_cid,))
+            else:
+                cur.execute("UPDATE youtube_channels SET channel_id = ? WHERE channel_id = ?", (real_cid, old_cid))
+
         # Seed YouTube channels
         for ch in DEFAULT_YOUTUBE_CHANNELS:
             cur.execute(
@@ -398,13 +415,16 @@ def init_database() -> None:
 
 def get_all_settings() -> Dict[str, Any]:
     result = dict(DEFAULT_SETTINGS)
-    with get_conn() as conn:
-        rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
-        for r in rows:
-            try:
-                result[r["key"]] = json.loads(r["value_json"])
-            except Exception:
-                result[r["key"]] = r["value_json"]
+    try:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
+            for r in rows:
+                try:
+                    result[r["key"]] = json.loads(r["value_json"])
+                except Exception:
+                    result[r["key"]] = r["value_json"]
+    except sqlite3.OperationalError:
+        pass
     return result
 
 

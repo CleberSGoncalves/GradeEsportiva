@@ -135,7 +135,7 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.wait_for_selector("#learnerResultBox:not(.hidden)", timeout=10000)
             assert "Gabriel Casagrande" in page.locator("#learnerPreviewBody").inner_text()
             page.click("#btnSaveLearnedSite")
-            page.wait_for_selector("text=Stock Car Oficial E2E", timeout=8000)
+            page.wait_for_selector("#sourcesGrid >> text=Stock Car Oficial E2E", timeout=8000)
 
             # 5. Aba 3: Central de Logs
             page.click("button[data-tab='logs']")
