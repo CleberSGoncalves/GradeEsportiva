@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Central de Grade Esportiva — IBOPE Repucom</title>
+  <link rel="stylesheet" href="/static/css/style.css?v=1.0.0">
+</head>
+<body>
+
+  <!-- OVERLAY DE LOGIN (Active Directory / Local) -->
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="login-logo">📡</div>
+        <div>
+          <h1>Central de Grade Esportiva</h1>
+          <p>IBOPE Repucom • Monitoramento de Transmissões</p>
+        </div>
+      </div>
+
+      <div class="login-ad-badge">🔐 Autenticação Rede Corporativa (AD / grupoibope.corp)</div>
+
+      <div id="loginError" class="login-error hidden"></div>
+
+      <form id="loginForm">
+        <div class="form-group">
+          <label for="loginUser">Usuário de Rede (AD) ou Local</label>
+          <input type="text" id="loginUser" placeholder="ex: nome.sobrenome ou suportesmme" autocomplete="username" required>
+        </div>
+        <div class="form-group">
+          <label for="loginPass">Senha</label>
+          <input type="password" id="loginPass" placeholder="Digite sua senha de rede" autocomplete="current-password" required>
+        </div>
+        <button type="submit" id="btnLoginSubmit" class="btn btn-primary" style="width:100%; padding:10px; margin-top:6px;">
+          Entrar no Dashboard
+        </button>
+      </form>
+      <p style="font-size:11px; color:var(--text-muted); margin-top:14px; text-align:center;">
+        Suporta <code>usuario</code>, <code>usuario@ibope.com</code> ou <code>GRUPOIBOPE\usuario</code>
+      </p>
+    </div>
+  </div>
+
+  <!-- SHELL PRINCIPAL -->
+  <div id="appShell" class="hidden" style="display:flex; flex-direction:column; min-height:100vh;">
+
+    <!-- NAVBAR -->
+    <header class="navbar">
+      <div class="brand">
+        <div class="brand-icon">📡</div>
+        <div>
+          <span class="brand-title">Grade Esportiva</span>
+          <span class="brand-sub">IBOPE Repucom • v1.0</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="dashboard">📊 Grade &amp; Visão Geral</button>
+        <button class="nav-tab" data-tab="sources">🌐 Fontes &amp; Site Learner</button>
+        <button class="nav-tab" data-tab="logs">📜 Central de Logs</button>
+        <button class="nav-tab" data-tab="settings">⚙️ Configurações</button>
+      </nav>
+
+      <div class="nav-right">
+        <span id="navHeadlessBadge" class="status-pill green" title="Modo do navegador para scraping">🕵️ Headless ON</span>
+        <span id="navScheduleBadge" class="status-pill blue" title="Próxima coleta automática">⏰ 09:00 BRT</span>
+        <div class="user-pill">
+          <span id="navUserName">Usuário</span>
+          <span id="navUserRole" class="role-tag">ADMIN</span>
+        </div>
+        <button id="btnLogout" class="btn btn-ghost btn-sm" title="Sair">Sair</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+
+      <!-- ================================================================ -->
+      <!-- ABA 1: GRADE & VISÃO GERAL                                       -->
+      <!-- ================================================================ -->
+      <section id="tab-dashboard" class="tab-panel">
+
+        <div class="action-bar">
+          <div class="action-group">
+            <button class="preset-btn active" data-preset="d1">Ontem (D-1)</button>
+            <button class="preset-btn" data-preset="today">Hoje</button>
+            <button class="preset-btn" data-preset="7d">7 Dias</button>
+            <button class="preset-btn" data-preset="30d">30 Dias</button>
+            <button class="preset-btn" data-preset="all">Tudo</button>
+            <input type="date" id="filterDateFrom" title="Data inicial">
+            <span style="color:var(--text-muted); font-size:12px;">até</span>
+            <input type="date" id="filterDateTo" title="Data final">
+            <button id="btnApplyDates" class="btn btn-ghost btn-sm">Aplicar</button>
+          </div>
+
+          <div class="action-group">
+            <button id="btnOpenCollectModal" class="btn btn-primary">▶ Coletar Agora</button>
+            <button id="btnOpenNewEvent" class="btn btn-ghost">+ Novo Evento</button>
+            <button id="btnOpenExportModal" class="btn btn-success">📥 Exportar Excel (.xlsx)</button>
+          </div>
+        </div>
+
+        <!-- KPIs -->
+        <div class="kpi-grid">
+          <div class="kpi-card" style="--kpi-accent:#3b82f6;">
+            <div class="kpi-label">Eventos no Período</div>
+            <div class="kpi-value" id="kpiPeriodEvents">0</div>
+            <div class="kpi-sub" id="kpiTotalDb">Total histórico: 0</div>
+          </div>
+          <div class="kpi-card" style="--kpi-accent:#06b6d4;">
+            <div class="kpi-label">Emissoras Cobertas</div>
+            <div class="kpi-value" id="kpiBroadcasters">0</div>
+            <div class="kpi-sub">TV Fechada, Aberta &amp; Streaming</div>
+          </div>
+          <div class="kpi-card" style="--kpi-accent:#10b981;">
+            <div class="kpi-label">Modalidades Ativas</div>
+            <div class="kpi-value" id="kpiModalities">0</div>
+            <div class="kpi-sub">Prefixos canônicos ativos</div>
+          </div>
+          <div class="kpi-card" style="--kpi-accent:#8b5cf6;">
+            <div class="kpi-label">Fontes Oficiais</div>
+            <div class="kpi-value" id="kpiSourcesHealth">0/0</div>
+            <div class="kpi-sub" id="kpiSourcesSub">Conectores saudáveis</div>
+          </div>
+          <div class="kpi-card" style="--kpi-accent:#f59e0b;">
+            <div class="kpi-label">Duplicatas Bloqueadas</div>
+            <div class="kpi-value" id="kpiDuplicates">0</div>
+            <div class="kpi-sub" id="kpiNextRunSub">Próx. rotina: 09:00 BRT</div>
+          </div>
+        </div>
+
+        <!-- GRÁFICOS INTERATIVOS (Zero CDN) -->
+        <div class="charts-grid">
+          <div class="chart-card">
+            <div class="chart-title"><span>📺 Top Emissoras</span><span style="font-size:10.5px; color:var(--text-muted);">Clique p/ filtrar</span></div>
+            <div class="chart-body" id="chartBroadcasters"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title"><span>🏆 Modalidades (Prefixos)</span><span style="font-size:10.5px; color:var(--text-muted);">Clique p/ filtrar</span></div>
+            <div class="chart-body" id="chartModalities"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title"><span>🕒 Pico por Faixa Horária</span><span style="font-size:10.5px; color:var(--text-muted);">BRT</span></div>
+            <div class="chart-body" id="chartHourly"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title"><span>📈 Volume Diário (14 dias)</span><span style="font-size:10.5px; color:var(--text-muted);">Histórico</span></div>
+            <div class="chart-body" id="chartDaily"></div>
+          </div>
+        </div>
+
+        <!-- TABELA CANÔNICA (6 COLUNAS DO BLUEPRINT) -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">📋 Grade Canônica de Eventos Esportivos <span id="tableCountBadge" class="badge badge-info">0 registros</span></div>
+            <div class="action-group">
+              <select id="filterBroadcaster"><option value="ALL">Todas Emissoras</option></select>
+              <select id="filterPrefix"><option value="ALL">Todas Modalidades</option></select>
+              <input type="text" id="filterSearch" placeholder="Buscar time, campeonato, canal..." style="min-width:220px;">
+              <button id="btnClearFilters" class="btn btn-ghost btn-sm">Limpar</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>DATA</th>
+                  <th>EMISSORA</th>
+                  <th>HORA</th>
+                  <th>TIME CASA</th>
+                  <th>TIME VISITANTE</th>
+                  <th>CAMPEONATO</th>
+                  <th>FONTE OFICIAL</th>
+                  <th style="width:92px;">AÇÕES</th>
+                </tr>
+              </thead>
+              <tbody id="eventsTableBody">
+                <tr><td colspan="8" class="empty-state">Carregando grade esportiva...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- ABA 2: FONTES OFICIAIS & SITE LEARNER STUDIO                     -->
+      <!-- ================================================================ -->
+      <section id="tab-sources" class="tab-panel hidden">
+
+        <!-- STUDIO INTELIGENTE DE APRENDIZADO DE NOVOS SITES -->
+        <div class="learner-hero">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+            <div>
+              <h2 style="font-size:16.5px; font-weight:800; color:#fff;">🧠 Site Learner Studio — Ensinar Novo Site Oficial</h2>
+              <p style="font-size:12.5px; color:var(--text-secondary); margin-top:3px;">
+                Informe a URL de um site oficial e descreva o que deseja coletar. O motor intercepta APIs JSON (XHR), JSON-LD, tabelas e cards dinâmicos para aprender automaticamente a extração nas 6 colunas canônicas.
+              </p>
+            </div>
+            <span id="learnerAiModePill" class="status-pill blue">Modo Híbrido: Local + IA</span>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group" style="grid-column: span 2;">
+              <label for="learnerUrl">URL do Novo Site Oficial *</label>
+              <input type="url" id="learnerUrl" placeholder="https://superliga.cbv.com.br/tabela ou https://siteoficial.com.br/jogos">
+            </div>
+            <div class="form-group">
+              <label for="learnerName">Nome da Fonte *</label>
+              <input type="text" id="learnerName" placeholder="Ex: CBV Superliga Oficial">
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="learnerBroadcaster">Emissora Padrão (se ausente na página)</label>
+              <input type="text" id="learnerBroadcaster" placeholder="Ex: SporTV 2, CazéTV (ou deixe vazio)">
+            </div>
+            <div class="form-group">
+              <label for="learnerPrefix">Modalidade / Prefixo Padrão</label>
+              <select id="learnerPrefix">
+                <option value="">Detectar automaticamente</option>
+              </select>
+            </div>
+            <div class="form-group" style="justify-content:flex-end;">
+              <label style="display:flex; align-items:center; gap:8px; cursor:pointer; padding-top:16px;">
+                <input type="checkbox" id="learnerForceVisible">
+                <span>👁️ Abrir navegador visível neste aprendizado</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="learnerInstruction">O que o motor precisa coletar neste site? (Instrução em linguagem natural)</label>
+            <textarea id="learnerInstruction" rows="2" placeholder="Ex: Coletar a tabela de jogos com data, horário, time da casa, visitante, campeonato e canal de transmissão."></textarea>
+          </div>
+
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <button id="btnAnalyzeSite" class="btn btn-primary">🧠 Analisar e Aprender Site</button>
+            <button id="btnResetLearner" class="btn btn-ghost btn-sm">Limpar Formulário</button>
+            <span id="learnerLoadingMsg" class="hidden" style="color:#93c5fd; font-size:12.5px;">⏳ Inspecionando DOM, APIs XHR e testando extração...</span>
+          </div>
+
+          <!-- RESULTADO E PRÉVIA AO VIVO DO APRENDIZADO -->
+          <div id="learnerResultBox" class="hidden" style="margin-top:18px; padding-top:16px; border-top:1px solid rgba(255,255,255,0.12);">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="learnerStrategyBadge" class="badge badge-info">Estratégia</span>
+                <span id="learnerConfidenceBadge" class="badge badge-ok">Confiança 0%</span>
+                <span id="learnerCountBadge" class="badge badge-bc">0 eventos na prévia</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:10px;">
+                <label style="font-size:12px; display:flex; align-items:center; gap:6px; cursor:pointer;">
+                  <input type="checkbox" id="learnerImportNow" checked>
+                  Importar eventos da prévia agora
+                </label>
+                <button id="btnSaveLearnedSite" class="btn btn-success">✅ Salvar e Ativar na Coleta Diária</button>
+              </div>
+            </div>
+
+            <p id="learnerSummaryText" style="font-size:12.5px; color:#e2e8f0; margin-bottom:10px;"></p>
+
+            <div id="learnerApisBox" class="hidden" style="margin-bottom:12px;">
+              <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin-bottom:4px;">🔎 APIs JSON / XHR Detectadas na Página:</div>
+              <div id="learnerApisList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+            </div>
+
+            <div class="table-wrap" style="max-height:240px; overflow-y:auto; margin-bottom:12px;">
+              <table>
+                <thead>
+                  <tr><th>DATA</th><th>EMISSORA</th><th>HORA</th><th>TIME CASA</th><th>TIME VISITANTE</th><th>CAMPEONATO</th></tr>
+                </thead>
+                <tbody id="learnerPreviewBody"></tbody>
+              </table>
+            </div>
+
+            <!-- Refinamento Interativo -->
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px;">
+              <input type="text" id="learnerFeedback" placeholder="Quer ajustar algo? Ex: 'filtrar apenas Superliga' ou 'emissora está na coluna 5'" style="flex:1; min-width:260px;">
+              <button id="btnRefineSite" class="btn btn-cyan btn-sm">🔄 Re-aprender / Refinar</button>
+              <button id="btnToggleRecipeEditor" class="btn btn-ghost btn-sm">{ } Editar Receita JSON</button>
+            </div>
+
+            <div id="learnerRecipeEditorWrap" class="hidden">
+              <label style="font-size:11.5px; color:var(--text-muted); display:block; margin-bottom:4px;">Receita JSON Executável (Modo Avançado):</label>
+              <textarea id="learnerRecipeJson" class="code-box"></textarea>
+            </div>
+          </div>
+        </div>
+
+        <!-- CATÁLOGO DE FONTES OFICIAIS -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">🛰️ Fontes Oficiais Ativas e Aprendidas</div>
+            <button id="btnRefreshSources" class="btn btn-ghost btn-sm">↻ Atualizar</button>
+          </div>
+          <div id="sourcesGrid" class="sources-grid"></div>
+        </div>
+
+        <!-- CANAIS OFICIAIS YOUTUBE -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">▶️ Canais Oficiais YouTube Data API v3</div>
+          </div>
+          <div class="form-row" style="margin-bottom:10px;">
+            <input type="text" id="ytNewChannelId" placeholder="Channel ID (ex: UC4j1m_vL4qG_qfUu_5iRk4A)">
+            <input type="text" id="ytNewName" placeholder="Nome do Canal (ex: Stock Car Oficial)">
+            <input type="text" id="ytNewBroadcaster" placeholder="Emissora Canônica (ex: YouTube Stock Car)">
+            <select id="ytNewPrefix"><option value="">Prefixo auto</option></select>
+            <button id="btnAddYtChannel" class="btn btn-primary btn-sm">+ Adicionar Canal</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>CANAL</th><th>CHANNEL ID</th><th>EMISSORA CANÔNICA</th><th>PREFIXO PADRÃO</th><th style="width:90px;">AÇÃO</th></tr>
+              </thead>
+              <tbody id="ytChannelsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- ABA 3: CENTRAL DE LOGS & HISTÓRICO DE COLETAS                    -->
+      <!-- ================================================================ -->
+      <section id="tab-logs" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">📜 Logs do Serviço e Conectores em Tempo Real <span id="logStatsBadge" class="badge badge-info">0 linhas</span></div>
+            <div class="action-group">
+              <select id="logSeverity">
+                <option value="ALL">Todas Severidades</option>
+                <option value="INFO">INFO</option>
+                <option value="WARNING">ATENÇÃO</option>
+                <option value="ERROR">ERRO</option>
+              </select>
+              <select id="logModule"><option value="ALL">Todos Módulos</option></select>
+              <input type="text" id="logSearch" placeholder="Filtrar texto no log..." style="min-width:190px;">
+              <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+                <input type="checkbox" id="logAutoRefresh" checked> Auto (4s)
+              </label>
+              <button id="btnRefreshLogs" class="btn btn-ghost btn-sm">↻ Atualizar</button>
+              <button id="btnDownloadLogs" class="btn btn-cyan btn-sm">⬇ Baixar .log</button>
+              <button id="btnClearLogs" class="btn btn-danger btn-sm">🗑 Limpar</button>
+            </div>
+          </div>
+
+          <div id="logConsole" class="log-console">
+            <div class="empty-state">Carregando logs...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">🕒 Histórico de Execuções de Coleta (Jobs)</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#JOB</th>
+                  <th>ORIGEM</th>
+                  <th>RESPONSÁVEL</th>
+                  <th>DATA-ALVO</th>
+                  <th>INÍCIO</th>
+                  <th>DURAÇÃO</th>
+                  <th>ENCONTRADOS</th>
+                  <th>NOVOS</th>
+                  <th>DUPLICATAS</th>
+                  <th>STATUS</th>
+                </tr>
+              </thead>
+              <tbody id="jobsHistoryBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- ABA 4: CONFIGURAÇÕES                                             -->
+      <!-- ================================================================ -->
+      <section id="tab-settings" class="tab-panel hidden">
+        <div class="settings-grid">
+          <aside class="settings-nav">
+            <button class="settings-nav-btn active" data-sub="scraping">🕵️ Motor &amp; Agendamento</button>
+            <button class="settings-nav-btn" data-sub="excel">📊 Planilha Mestre Excel</button>
+            <button class="settings-nav-btn" data-sub="apis">🔑 Chaves API &amp; IA Gemini</button>
+            <button class="settings-nav-btn" data-sub="dictionary">🏷️ Prefixos &amp; Emissoras</button>
+            <button class="settings-nav-btn" data-sub="ldap">🏢 Active Directory &amp; Usuários</button>
+          </aside>
+
+          <div>
+            <!-- SUB-ABA: SCRAPING & AGENDAMENTO -->
+            <div id="sub-scraping" class="card settings-sub">
+              <div class="card-header">
+                <div class="card-title">🕵️ Motor de Coleta (Playwright) &amp; Agendador Diário</div>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Modo Headless (Navegador Invisível)</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">
+                    Habilitado por padrão para máxima performance em servidor 24x7. Desative apenas se quiser visualizar o navegador executando a coleta em tempo real.
+                  </div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgHeadless" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Bloquear Imagens, Fontes e Mídia no Scraping</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Acelera drasticamente a renderização de páginas dinâmicas (EPG e Site Learner).</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgBlockAssets" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Coleta Automática Diária Ativada</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Executa automaticamente todos os dias no Horário de Brasília (America/Sao_Paulo).</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgScheduleEnabled" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="cfgScheduleTime">Horário da Coleta Diária (BRT)</label>
+                  <input type="time" id="cfgScheduleTime" value="09:00">
+                </div>
+                <div class="form-group">
+                  <label for="cfgWindowDays">Janela Padrão (dias atrás — D-1 = 1)</label>
+                  <input type="number" id="cfgWindowDays" min="0" max="7" value="1">
+                </div>
+                <div class="form-group">
+                  <label for="cfgTimeout">Timeout por Requisição (segundos)</label>
+                  <input type="number" id="cfgTimeout" min="5" max="120" value="30">
+                </div>
+                <div class="form-group">
+                  <label for="cfgRetries">Tentativas Automáticas (Retries)</label>
+                  <input type="number" id="cfgRetries" min="0" max="5" value="2">
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="cfgUserAgent">User-Agent HTTP / Navegador</label>
+                <input type="text" id="cfgUserAgent">
+              </div>
+
+              <button id="btnSaveScraping" class="btn btn-primary">💾 Salvar Configurações do Motor</button>
+            </div>
+
+            <!-- SUB-ABA: EXCEL MASTER -->
+            <div id="sub-excel" class="card settings-sub hidden">
+              <div class="card-header">
+                <div class="card-title">📊 Planilha Mestre Canônica (Pasta1.xlsx)</div>
+              </div>
+              <p style="font-size:12.5px; color:var(--text-muted); margin-bottom:14px;">
+                Configure um arquivo <code>.xlsx</code> local ou de rede (UNC) para anexar os novos eventos preservando cabeçalhos, estilos e garantindo zero duplicações nas 6 colunas canônicas.
+              </p>
+
+              <div class="form-group">
+                <label for="cfgExcelPath">Caminho Completo da Planilha Mestre (ex: C:\Planilhas\Pasta1.xlsx ou \\servidor\pasta\Pasta1.xlsx)</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="cfgExcelPath" style="flex:1;" placeholder="C:\GradeEsportiva\Pasta1.xlsx">
+                  <button id="btnTestExcelPath" class="btn btn-cyan">🔍 Testar Caminho</button>
+                </div>
+              </div>
+
+              <div id="excelTestResult" class="hidden" style="margin-bottom:12px; font-size:12.5px;"></div>
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Auto-Append após a coleta diária das 09:00</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Anexa automaticamente os novos eventos coletados na planilha mestre configurada acima.</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgExcelAutoAppend">
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Criar Backup Automático antes de gravar</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Salva uma cópia datada (<code>Pasta1_backup_YYYYMMDD.xlsx</code>) antes de cada append.</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgExcelAutoBackup" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <button id="btnSaveExcelCfg" class="btn btn-primary">💾 Salvar Configuração Excel</button>
+            </div>
+
+            <!-- SUB-ABA: CHAVES API & GEMINI -->
+            <div id="sub-apis" class="card settings-sub hidden">
+              <div class="card-header">
+                <div class="card-title">🔑 Chaves de API (YouTube Data API v3 &amp; Google Gemini)</div>
+              </div>
+
+              <div class="form-group">
+                <label for="cfgYoutubeKey">YouTube Data API v3 Key (CazéTV, GOAT, LNF TV, NBB)</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="password" id="cfgYoutubeKey" style="flex:1;" placeholder="Cole sua YouTube API Key aqui">
+                  <button id="btnTestYoutube" class="btn btn-cyan">Testar YouTube</button>
+                </div>
+                <span id="ytKeyStatus" style="font-size:11.5px; color:var(--text-muted);"></span>
+              </div>
+
+              <hr style="border:none; border-top:1px solid var(--border-color); margin:16px 0;">
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Habilitar IA Gemini no Site Learner (Opcional)</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Turbina a interpretação de instruções em linguagem natural para sites complexos. Sem chave, o motor local continua 100% operacional.</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgGeminiEnabled" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group" style="grid-column: span 2;">
+                  <label for="cfgGeminiKey">Google Gemini API Key</label>
+                  <div style="display:flex; gap:8px;">
+                    <input type="password" id="cfgGeminiKey" style="flex:1;" placeholder="AIza...">
+                    <button id="btnTestGemini" class="btn btn-cyan">Testar Gemini</button>
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label for="cfgGeminiModel">Modelo Gemini</label>
+                  <select id="cfgGeminiModel">
+                    <option value="gemini-2.5-flash">gemini-2.5-flash (Recomendado)</option>
+                    <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Ultra-econômico)</option>
+                    <option value="gemini-2.5-pro">gemini-2.5-pro (Precisão máxima)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="geminiUsageBox" style="background:rgba(10,14,23,0.7); border:1px solid var(--border-color); border-radius:8px; padding:10px 14px; margin-bottom:14px; font-size:12px; color:var(--text-secondary);">
+                Consumo mensal IA: 0 chamadas • 0 tokens • US$ 0.00 (R$ 0,00)
+              </div>
+
+              <button id="btnSaveApis" class="btn btn-primary">💾 Salvar Chaves de API</button>
+            </div>
+
+            <!-- SUB-ABA: DICIONÁRIO DE PREFIXOS & EMISSORAS -->
+            <div id="sub-dictionary" class="card settings-sub hidden">
+              <div class="card-header">
+                <div class="card-title">🏷️ Dicionário de Prefixos Canônicos de Modalidade</div>
+              </div>
+
+              <div class="form-row" style="margin-bottom:10px;">
+                <input type="text" id="prefCode" placeholder="Prefixo (ex: FUT)" maxlength="6">
+                <input type="text" id="prefModality" placeholder="Modalidade (ex: Futebol)">
+                <input type="color" id="prefColor" value="#3b82f6" style="height:34px; padding:2px;">
+                <input type="text" id="prefKeywords" placeholder="Palavras-chave separadas por vírgula">
+                <label style="display:flex; align-items:center; gap:6px; font-size:12px;">
+                  <input type="checkbox" id="prefIndividual"> Individual (sem visitante)
+                </label>
+                <button id="btnAddPrefix" class="btn btn-primary btn-sm">+ Salvar Prefixo</button>
+              </div>
+
+              <div class="table-wrap" style="max-height:260px; overflow-y:auto; margin-bottom:18px;">
+                <table>
+                  <thead><tr><th>PREFIXO</th><th>MODALIDADE</th><th>INDIVIDUAL</th><th>PALAVRAS-CHAVE</th><th>AÇÃO</th></tr></thead>
+                  <tbody id="prefixesBody"></tbody>
+                </table>
+              </div>
+
+              <div class="card-header" style="margin-top:8px;">
+                <div class="card-title">📺 Aliases de Normalização de Emissoras</div>
+              </div>
+              <div class="form-row" style="margin-bottom:10px;">
+                <input type="text" id="aliasRaw" placeholder="Texto recebido (ex: star+)">
+                <input type="text" id="aliasCanonical" placeholder="Nome Canônico (ex: Disney+)">
+                <button id="btnAddAlias" class="btn btn-primary btn-sm">+ Salvar Alias</button>
+              </div>
+              <div class="table-wrap" style="max-height:200px; overflow-y:auto;">
+                <table>
+                  <thead><tr><th>ALIAS RECEBIDO</th><th>EMISSORA CANÔNICA</th><th style="width:80px;">AÇÃO</th></tr></thead>
+                  <tbody id="aliasesBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- SUB-ABA: ACTIVE DIRECTORY & USUÁRIOS -->
+            <div id="sub-ldap" class="card settings-sub hidden">
+              <div class="card-header">
+                <div class="card-title">🏢 Integração Active Directory / LDAP (Grupo IBOPE)</div>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">Autenticação Active Directory Ativa</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Permite login com usuário de rede corporativo (ex: grupoibope.corp).</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="ldapActive" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group"><label>Domínio</label><input type="text" id="ldapName"></div>
+                <div class="form-group"><label>Servidor AD (IP / Host)</label><input type="text" id="ldapServer"></div>
+                <div class="form-group"><label>Porta</label><input type="number" id="ldapPort" value="389"></div>
+                <div class="form-group"><label>Timeout (s)</label><input type="number" id="ldapTimeout" value="5"></div>
+              </div>
+
+              <div class="form-row">
+                <div class="form-group"><label>Bind User (Conta de Serviço)</label><input type="text" id="ldapBindUser"></div>
+                <div class="form-group"><label>Bind Password</label><input type="password" id="ldapBindPass" placeholder="********"></div>
+                <div class="form-group">
+                  <label>Perfil Padrão (Auto-Cadastro AD)</label>
+                  <select id="ldapDefaultRole">
+                    <option value="operador">Operador</option>
+                    <option value="visualizador">Visualizador</option>
+                    <option value="admin">Administrador</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label>Base DN</label>
+                <input type="text" id="ldapBaseDn">
+              </div>
+
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:18px;">
+                <button id="btnSaveLdap" class="btn btn-primary">💾 Salvar LDAP</button>
+                <button id="btnTestLdap" class="btn btn-cyan">🔌 Testar Conexão AD</button>
+              </div>
+
+              <div class="card-header">
+                <div class="card-title">👥 Gestão de Usuários &amp; Permissões (RBAC)</div>
+              </div>
+
+              <div class="form-row" style="margin-bottom:10px;">
+                <input type="text" id="newUserUsername" placeholder="Login (ex: joao.silva)">
+                <input type="text" id="newUserFullName" placeholder="Nome Completo">
+                <input type="text" id="newUserEmail" placeholder="Email">
+                <select id="newUserAuthType">
+                  <option value="ldap">Active Directory (AD)</option>
+                  <option value="local">Local (Contingência)</option>
+                </select>
+                <select id="newUserRole">
+                  <option value="operador">Operador</option>
+                  <option value="admin">Admin</option>
+                  <option value="visualizador">Visualizador</option>
+                </select>
+                <input type="password" id="newUserPass" placeholder="Senha (só se Local)">
+                <button id="btnCreateUser" class="btn btn-success btn-sm">+ Adicionar Usuário</button>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>USUÁRIO</th><th>NOME</th><th>TIPO</th><th>PERFIL</th><th>STATUS</th><th>ÚLTIMO LOGIN</th><th>AÇÃO</th></tr></thead>
+                  <tbody id="usersBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- MODAL: COLETAR AGORA -->
+  <div id="modalCollect" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>▶ Executar Coleta de Eventos Oficiais</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalCollect')">✕</button>
+      </div>
+      <div class="form-group">
+        <label for="collectTargetDate">Data-Alvo dos Eventos (padrão D-1 / Ontem)</label>
+        <input type="date" id="collectTargetDate">
+      </div>
+      <div class="form-group">
+        <label>Fontes Oficiais para Coletar</label>
+        <div id="collectSourcesChecklist" style="display:flex; flex-direction:column; gap:6px; max-height:180px; overflow-y:auto; padding:8px; background:rgba(10,14,23,0.7); border-radius:8px;"></div>
+      </div>
+
+      <div id="collectProgressArea" class="hidden" style="margin:12px 0;">
+        <div style="display:flex; justify-content:space-between; font-size:12px;">
+          <span id="collectProgressLabel">Iniciando conectores...</span>
+          <span id="collectProgressPct">0%</span>
+        </div>
+        <div class="progress-bar-track"><div id="collectProgressFill" class="progress-bar-fill" style="width:0%"></div></div>
+        <div id="collectProgressDetails" style="font-size:11.5px; color:var(--text-secondary);"></div>
+      </div>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+        <button class="btn btn-ghost" onclick="closeModal('modalCollect')">Fechar</button>
+        <button id="btnStartCollect" class="btn btn-primary">▶ Iniciar Coleta Agora</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: NOVO / EDITAR EVENTO -->
+  <div id="modalEvent" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modalEventTitle">Novo Evento Esportivo</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalEvent')">✕</button>
+      </div>
+      <input type="hidden" id="evEditId">
+      <div class="form-row">
+        <div class="form-group"><label>DATA (DD/MM/AAAA) *</label><input type="text" id="evDate" placeholder="25/03/2026" required></div>
+        <div class="form-group"><label>HORA (HH:MM) *</label><input type="text" id="evTime" placeholder="19:00" required></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>EMISSORA *</label><input type="text" id="evBroadcaster" placeholder="SporTV, Premiere, CazéTV, Disney+" required></div>
+        <div class="form-group"><label>CAMPEONATO (com prefixo) *</label><input type="text" id="evChampionship" placeholder="FUT BRASILEIRO A" required></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>TIME CASA / ATLETA 1 *</label><input type="text" id="evHome" placeholder="Corinthians" required></div>
+        <div class="form-group"><label>TIME VISITANTE (vazio em indiv.)</label><input type="text" id="evAway" placeholder="Palmeiras"></div>
+      </div>
+      <div class="form-group"><label>URL de Comprovação (opcional)</label><input type="url" id="evSourceUrl" placeholder="https://..."></div>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+        <button class="btn btn-ghost" onclick="closeModal('modalEvent')">Cancelar</button>
+        <button id="btnSaveEvent" class="btn btn-success">💾 Salvar Evento</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EXPORTAR EXCEL (.xlsx) -->
+  <div id="modalExport" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>📥 Exportar para Excel — Formato Canônico (6 Colunas)</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalExport')">✕</button>
+      </div>
+      <p style="font-size:12.5px; color:var(--text-secondary); margin-bottom:14px;">
+        Exporta exatamente os campos <code>DATA | EMISSORA | HORA | TIME CASA | TIME VISITANTE | CAMPEONATO</code> respeitando os filtros ativos na Grade.
+      </p>
+
+      <div style="display:flex; flex-direction:column; gap:12px;">
+        <div class="card" style="margin:0;">
+          <strong style="display:block; margin-bottom:6px;">1. Baixar Nova Planilha Canônica (.xlsx)</strong>
+          <p style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">Gera um arquivo Excel formatado e pronto para importação com os eventos filtrados.</p>
+          <button id="btnDownloadNewExcel" class="btn btn-success">⬇ Baixar Excel Filtrado (.xlsx)</button>
+        </div>
+
+        <div class="card" style="margin:0;">
+          <strong style="display:block; margin-bottom:6px;">2. Anexar (Append) em Planilha Existente (Upload)</strong>
+          <p style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">Envie sua <code>Pasta1.xlsx</code>: o sistema preserva cabeçalhos/estilos, bloqueia duplicatas e devolve a planilha atualizada.</p>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <input type="file" id="exportUploadFile" accept=".xlsx" style="flex:1;">
+            <button id="btnAppendUploadExcel" class="btn btn-cyan">➕ Anexar e Baixar</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin:0;">
+          <strong style="display:block; margin-bottom:6px;">3. Anexar Direto na Planilha Mestre do Servidor</strong>
+          <p style="font-size:12px; color:var(--text-muted); margin-bottom:8px;">Grava diretamente no caminho configurado em Configurações (com backup automático).</p>
+          <div style="display:flex; gap:8px;">
+            <input type="text" id="exportMasterPathInput" placeholder="Caminho Pasta1.xlsx" style="flex:1;">
+            <button id="btnAppendMasterExcel" class="btn btn-primary">💾 Anexar na Mestre</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOASTS -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/static/js/app.js?v=1.0.0"></script>
+</body>
+</html>

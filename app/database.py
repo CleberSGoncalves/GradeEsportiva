@@ -1,0 +1,467 @@
+# app/database.py
+"""
+Camada de persistência SQLite (WAL) da Central de Grade Esportiva.
+Gerencia eventos canônicos, fontes oficiais, receitas aprendidas (Site Learner),
+canais YouTube, dicionário de prefixos, aliases de emissoras, configurações,
+histórico de execuções, auditoria de IA e controle de usuários/sessões.
+"""
+import json
+import sqlite3
+from datetime import datetime
+from typing import Dict, Any, List, Optional
+from contextlib import contextmanager
+
+from app.config import DB_PATH, DATA_DIR, SECRETS_FILE
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "headless_mode": True,              # JÁ HABILITADO POR PADRÃO conforme solicitado
+    "block_heavy_assets": True,         # Bloqueia imagens/fontes/mídia no Playwright
+    "request_timeout_sec": 30,
+    "max_retries": 2,
+    "user_agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "schedule_enabled": True,
+    "schedule_time": "09:00",           # Diariamente às 09:00 BRT
+    "default_window_days": 1,           # D-1
+    "excel_master_path": "",            # Caminho opcional da Pasta1.xlsx
+    "excel_auto_append": False,         # Auto-append após coleta agendada das 09:00
+    "excel_auto_backup": True,          # Backup antes de alterar Pasta1.xlsx
+    "gemini_enabled": True,
+    "gemini_model": "gemini-2.5-flash",
+    "gemini_monthly_budget_usd": 10.0,
+}
+
+DEFAULT_PREFIXES: List[Dict[str, Any]] = [
+    {"code": "FUT", "modality": "Futebol de Campo", "color": "#10b981", "is_individual": 0,
+     "examples": "FUT BRASILEIRO A, FUT COPA DO BRASIL, FUT PAULISTA",
+     "keywords": "futebol,brasileirão,brasileiro,série a,serie a,série b,serie b,série c,série d,copa do brasil,paulista,carioca,gaúcho,mineiro,libertadores,sul-americana,champions,premier league,la liga,bundesliga,copa do mundo,seleção"},
+    {"code": "VOL", "modality": "Vôlei de Quadra", "color": "#3b82f6", "is_individual": 0,
+     "examples": "VOL SUPERLIGA M, VOL SUPERLIGA F, VOL NATIONS LEAGUE",
+     "keywords": "vôlei,volei,superliga,nations league,vnl,cbv,sul-americano de vôlei,copa brasil vôlei"},
+    {"code": "FSA", "modality": "Futsal", "color": "#06b6d4", "is_individual": 0,
+     "examples": "FSA LIGA NACIONAL, FSA COPA DO BRASIL",
+     "keywords": "futsal,lnf,liga nacional de futsal,cbfs,taça brasil futsal"},
+    {"code": "BAS", "modality": "Basquete", "color": "#f97316", "is_individual": 0,
+     "examples": "BAS NBB, BAS LBF",
+     "keywords": "basquete,nbb,lbf,nba,wnba,euroliga,lnb,copa super 8,bcla"},
+    {"code": "MTC", "modality": "Motociclismo", "color": "#ef4444", "is_individual": 1,
+     "examples": "MTC MOTOGP, MTC MOTO1000GP",
+     "keywords": "motogp,moto2,moto3,moto1000gp,superbike,motociclismo,motocross,sbk"},
+    {"code": "AUT", "modality": "Automobilismo", "color": "#eab308", "is_individual": 1,
+     "examples": "AUT STOCK CAR, AUT COPA TRUCK, AUT PORSCHE CUP",
+     "keywords": "stock car,copa truck,porsche cup,fórmula 1,formula 1,f1,f2,f3,f4,indy,nascar,wec,endurance,automobilismo,rally,sertões"},
+    {"code": "SRF", "modality": "Surfe", "color": "#0ea5e9", "is_individual": 1,
+     "examples": "SRF WSL CT, SRF WSL CHALLENGER",
+     "keywords": "surfe,surf,wsl,championship tour,challenger series,saquarema,pipeline"},
+    {"code": "VOP", "modality": "Vôlei de Praia", "color": "#f59e0b", "is_individual": 0,
+     "examples": "VOP CIRCUITO BRASILEIRO",
+     "keywords": "vôlei de praia,volei de praia,circuito brasileiro de vôlei de praia,beach pro tour"},
+    {"code": "SKT", "modality": "Skate", "color": "#a855f7", "is_individual": 1,
+     "examples": "SKT STU NATIONAL",
+     "keywords": "skate,stu,sls,street league,world skate,skateboarding"},
+    {"code": "TEN", "modality": "Tênis de Campo", "color": "#84cc16", "is_individual": 0,
+     "examples": "TEN RIO OPEN, TEN DAVIS CUP",
+     "keywords": "tênis,tenis,rio open,davis cup,atp,wta,roland garros,wimbledon,us open,australian open,masters 1000"},
+    {"code": "TEM", "modality": "Tênis de Campo (Alt.)", "color": "#65a30d", "is_individual": 0,
+     "examples": "TEM OPEN BRASIL",
+     "keywords": "tem,tenis masculino"},
+    {"code": "TEP", "modality": "Beach Tennis", "color": "#14b8a6", "is_individual": 0,
+     "examples": "TEP CIRCUITO MUNDIAL",
+     "keywords": "beach tennis,bt400,sand series,itf beach"},
+    {"code": "TMS", "modality": "Tênis de Mesa", "color": "#ec4899", "is_individual": 0,
+     "examples": "TMS COPA DO BRASIL",
+     "keywords": "tênis de mesa,tenis de mesa,wtt,cbtm,ping pong"},
+]
+
+DEFAULT_BROADCASTER_ALIASES: List[Dict[str, str]] = [
+    {"alias": "sportv 1", "canonical": "SporTV"},
+    {"alias": "sportv 2", "canonical": "SporTV 2"},
+    {"alias": "sportv 3", "canonical": "SporTV 3"},
+    {"alias": "sportv4k", "canonical": "SporTV"},
+    {"alias": "premiere clubes", "canonical": "Premiere"},
+    {"alias": "premiere fc", "canonical": "Premiere"},
+    {"alias": "premiere 2", "canonical": "Premiere"},
+    {"alias": "premiere 3", "canonical": "Premiere"},
+    {"alias": "cazetv", "canonical": "CazéTV"},
+    {"alias": "caze tv", "canonical": "CazéTV"},
+    {"alias": "canal goat", "canonical": "Canal GOAT"},
+    {"alias": "goat", "canonical": "Canal GOAT"},
+    {"alias": "disney plus", "canonical": "Disney+"},
+    {"alias": "star+", "canonical": "Disney+"},
+    {"alias": "star plus", "canonical": "Disney+"},
+    {"alias": "espn brasil", "canonical": "ESPN"},
+    {"alias": "espn 1", "canonical": "ESPN"},
+    {"alias": "lnftv", "canonical": "LNF TV"},
+    {"alias": "lnf tv", "canonical": "LNF TV"},
+    {"alias": "nbb oficial", "canonical": "YouTube NBB"},
+    {"alias": "tv globo", "canonical": "Globo"},
+    {"alias": "rede globo", "canonical": "Globo"},
+    {"alias": "ge", "canonical": "ge.globo"},
+    {"alias": "band sports", "canonical": "BandSports"},
+    {"alias": "tnt sports", "canonical": "TNT"},
+    {"alias": "max", "canonical": "Max"},
+    {"alias": "hbo max", "canonical": "Max"},
+    {"alias": "amazon prime video", "canonical": "Prime Video"},
+    {"alias": "prime video", "canonical": "Prime Video"},
+    {"alias": "paramount plus", "canonical": "Paramount+"},
+]
+
+DEFAULT_YOUTUBE_CHANNELS: List[Dict[str, Any]] = [
+    {"channel_id": "UC4j1m_vL4qG_qfUu_5iRk4A", "name": "CazéTV", "broadcaster": "CazéTV", "default_prefix": "FUT", "is_active": 1},
+    {"channel_id": "UC3VzGZ5O6P8_mB_S2u4B9qQ", "name": "Canal GOAT", "broadcaster": "Canal GOAT", "default_prefix": "FUT", "is_active": 1},
+    {"channel_id": "UCDz2vJq4v9_P-Kx7S7kQeUg", "name": "LNF TV", "broadcaster": "LNF TV", "default_prefix": "FSA", "is_active": 1},
+    {"channel_id": "UCn-wQh7HhI6WvE4G3pL4YvA", "name": "NBB Oficial", "broadcaster": "YouTube NBB", "default_prefix": "BAS", "is_active": 1},
+]
+
+DEFAULT_SOURCES: List[Dict[str, Any]] = [
+    {
+        "slug": "youtube_official",
+        "name": "YouTube Data API v3 (Canais Oficiais)",
+        "source_type": "youtube_api",
+        "url": "https://www.googleapis.com/youtube/v3/search",
+        "default_broadcaster": "",
+        "default_prefix": "",
+        "description": "Coleta streams encerradas (eventType=completed) dos canais oficiais cadastrados: CazéTV, Canal GOAT, LNF TV, NBB Oficial e outros.",
+        "is_official": 1,
+        "is_builtin": 1,
+        "is_active": 1,
+        "recipe_json": "{}",
+    },
+    {
+        "slug": "cbf_official",
+        "name": "CBF / DCO — Competições Oficiais",
+        "source_type": "cbf_api",
+        "url": "https://www.cbf.com.br/futebol-brasileiro/competicoes",
+        "default_broadcaster": "",
+        "default_prefix": "FUT",
+        "description": "Séries A, B, C, D e Copa do Brasil diretamente dos feeds oficiais da CBF com emissora de transmissão.",
+        "is_official": 1,
+        "is_builtin": 1,
+        "is_active": 1,
+        "recipe_json": "{}",
+    },
+    {
+        "slug": "globo_epg",
+        "name": "Grade EPG Globo (SporTV / Premiere / ge)",
+        "source_type": "globo_epg",
+        "url": "https://ge.globo.com/programacao/",
+        "default_broadcaster": "SporTV",
+        "default_prefix": "",
+        "description": "Grade oficial de transmissões dos canais SporTV, Premiere e Globo via JSON feed com fallback Playwright headless.",
+        "is_official": 1,
+        "is_builtin": 1,
+        "is_active": 1,
+        "recipe_json": "{}",
+    },
+    {
+        "slug": "espn_epg",
+        "name": "Grade EPG ESPN / Disney+",
+        "source_type": "espn_epg",
+        "url": "https://www.espn.com.br/programacao",
+        "default_broadcaster": "ESPN",
+        "default_prefix": "",
+        "description": "Eventos esportivos transmitidos nos canais lineares ESPN e streaming Disney+ via API JSON / Playwright headless.",
+        "is_official": 1,
+        "is_builtin": 1,
+        "is_active": 1,
+        "recipe_json": "{}",
+    },
+]
+
+
+@contextmanager
+def get_conn():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_database() -> None:
+    """Inicializa todas as tabelas e popula os dados canônicos iniciais se ausentes."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                email TEXT,
+                role TEXT NOT NULL DEFAULT 'operador',
+                auth_type TEXT NOT NULL DEFAULT 'local',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_login TEXT
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS prefix_dictionary (
+                code TEXT PRIMARY KEY,
+                modality TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                is_individual INTEGER NOT NULL DEFAULT 0,
+                examples TEXT DEFAULT '',
+                keywords TEXT DEFAULT ''
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS broadcaster_aliases (
+                alias TEXT PRIMARY KEY,
+                canonical TEXT NOT NULL
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS youtube_channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                broadcaster TEXT NOT NULL,
+                default_prefix TEXT DEFAULT '',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                url TEXT NOT NULL,
+                default_broadcaster TEXT DEFAULT '',
+                default_prefix TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                user_instruction TEXT DEFAULT '',
+                recipe_json TEXT NOT NULL DEFAULT '{}',
+                is_official INTEGER NOT NULL DEFAULT 1,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                last_status TEXT DEFAULT 'never',
+                last_run_at TEXT,
+                last_latency_ms INTEGER DEFAULT 0,
+                last_events_count INTEGER DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                needs_relearn INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_date TEXT NOT NULL,
+                event_date_iso TEXT NOT NULL,
+                broadcaster TEXT NOT NULL,
+                event_time TEXT NOT NULL,
+                home_team TEXT NOT NULL,
+                away_team TEXT NOT NULL DEFAULT '',
+                championship TEXT NOT NULL,
+                prefix_code TEXT NOT NULL DEFAULT 'FUT',
+                source_slug TEXT DEFAULT '',
+                source_name TEXT DEFAULT '',
+                source_url TEXT DEFAULT '',
+                raw_title TEXT DEFAULT '',
+                dedup_key TEXT UNIQUE NOT NULL,
+                is_reviewed INTEGER NOT NULL DEFAULT 0,
+                is_manual INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                updated_by TEXT DEFAULT 'system'
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_events_date_iso ON events(event_date_iso)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_events_broadcaster ON events(broadcaster)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_events_prefix ON events(prefix_code)")
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS collection_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trigger_type TEXT NOT NULL,
+                triggered_by TEXT NOT NULL,
+                target_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms INTEGER DEFAULT 0,
+                events_found INTEGER DEFAULT 0,
+                events_inserted INTEGER DEFAULT 0,
+                duplicates_skipped INTEGER DEFAULT 0,
+                errors_count INTEGER DEFAULT 0,
+                summary_json TEXT DEFAULT '{}'
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_usage_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                operator TEXT NOT NULL,
+                module TEXT NOT NULL,
+                target TEXT NOT NULL,
+                model_used TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                cost_brl REAL NOT NULL DEFAULT 0.0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_detail TEXT DEFAULT ''
+            )
+        """)
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # Seed settings
+        for key, val in DEFAULT_SETTINGS.items():
+            cur.execute(
+                "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                (key, json.dumps(val, ensure_ascii=False), now),
+            )
+
+        # Seed prefixes
+        for p in DEFAULT_PREFIXES:
+            cur.execute(
+                """INSERT OR IGNORE INTO prefix_dictionary
+                   (code, modality, color, is_individual, examples, keywords)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (p["code"], p["modality"], p["color"], p["is_individual"], p["examples"], p["keywords"]),
+            )
+
+        # Seed broadcaster aliases
+        for a in DEFAULT_BROADCASTER_ALIASES:
+            cur.execute(
+                "INSERT OR IGNORE INTO broadcaster_aliases (alias, canonical) VALUES (?, ?)",
+                (a["alias"].lower(), a["canonical"]),
+            )
+
+        # Seed YouTube channels
+        for ch in DEFAULT_YOUTUBE_CHANNELS:
+            cur.execute(
+                """INSERT OR IGNORE INTO youtube_channels
+                   (channel_id, name, broadcaster, default_prefix, is_active, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (ch["channel_id"], ch["name"], ch["broadcaster"], ch["default_prefix"], ch["is_active"], now),
+            )
+
+        # Seed builtin official sources
+        for src in DEFAULT_SOURCES:
+            cur.execute(
+                """INSERT OR IGNORE INTO sources
+                   (slug, name, source_type, url, default_broadcaster, default_prefix,
+                    description, recipe_json, is_official, is_builtin, is_active, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    src["slug"], src["name"], src["source_type"], src["url"],
+                    src["default_broadcaster"], src["default_prefix"], src["description"],
+                    src["recipe_json"], src["is_official"], src["is_builtin"], src["is_active"],
+                    now, now,
+                ),
+            )
+
+
+def get_all_settings() -> Dict[str, Any]:
+    result = dict(DEFAULT_SETTINGS)
+    with get_conn() as conn:
+        rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
+        for r in rows:
+            try:
+                result[r["key"]] = json.loads(r["value_json"])
+            except Exception:
+                result[r["key"]] = r["value_json"]
+    return result
+
+
+def get_setting(key: str, default: Any = None) -> Any:
+    settings = get_all_settings()
+    return settings.get(key, default)
+
+
+def update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        for k, v in updates.items():
+            if k in DEFAULT_SETTINGS:
+                conn.execute(
+                    """INSERT INTO settings (key, value_json, updated_at)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
+                    (k, json.dumps(v, ensure_ascii=False), now),
+                )
+    return get_all_settings()
+
+
+# --- Armazenamento Seguro de Segredos (fora do Git) ---
+
+def _load_secrets_raw() -> Dict[str, str]:
+    if SECRETS_FILE.exists():
+        try:
+            return json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def get_secret(name: str, env_var: Optional[str] = None) -> str:
+    import os
+    if env_var:
+        ev = os.environ.get(env_var, "").strip()
+        if ev:
+            return ev
+    return _load_secrets_raw().get(name, "").strip()
+
+
+def set_secret(name: str, value: str) -> None:
+    if value is None:
+        return
+    clean = value.strip()
+    if clean.startswith("****"):
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    data = _load_secrets_raw()
+    data[name] = clean
+    SECRETS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def mask_secret(val: str) -> str:
+    if not val:
+        return ""
+    if len(val) <= 8:
+        return "********"
+    return f"****{val[-4:]}"

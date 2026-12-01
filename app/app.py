@@ -1,0 +1,1087 @@
+# app/app.py
+"""
+Servidor Web FastAPI — Central de Grade Esportiva (GradeEsportiva).
+Dashboard corporativo inspirado no Monitor_Servicos com:
+  - Login Active Directory (LDAP) + contingência local + RBAC
+  - Coleta oficial multi-fonte (YouTube API v3, CBF/DCO, EPG Globo/ESPN)
+  - Site Learner Studio (aprendizado inteligente de novos sites oficiais)
+  - Exportação Excel canônica (download filtrado ou Append seguro em Pasta1.xlsx)
+  - Central de Logs em tempo real + Histórico de execuções
+  - Configurações completas (Headless ON por padrão e alternável, agendamento 09:00, LDAP, APIs, Prefixos)
+"""
+import re
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from typing import Dict, Any, List, Optional
+from pathlib import Path
+
+from fastapi import FastAPI, Depends, HTTPException, Header, Query, Request, UploadFile, File, Form
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, FileResponse, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from pydantic import BaseModel
+
+from app.config import (
+    APP_DIR, APP_TITLE, APP_VERSION, PORT, LOG_FILE, TIMEZONE_NAME,
+    CANONICAL_COLUMNS, load_version_info,
+)
+from app.database import (
+    init_database, get_conn, get_all_settings, update_settings, mask_secret,
+)
+from app.auth import (
+    ensure_default_admin, authenticate_user, create_session, revoke_session,
+    validate_session, list_users, create_user, update_user,
+)
+from app.ldap_manager import (
+    get_ldap_config, save_ldap_config, test_ldap_connection, search_ldap_directory,
+)
+from app.normalizer import normalize_event_record
+from app.excel_exporter import (
+    build_canonical_workbook_bytes, append_events_to_file,
+    append_events_to_bytes, validate_master_excel_path,
+)
+from app.gemini_client import (
+    set_gemini_key, test_gemini_connection, get_ai_usage_summary,
+)
+from app.collectors.youtube_collector import (
+    get_youtube_api_key, set_youtube_api_key, test_youtube_api_key,
+)
+from app.collectors.orchestrator import (
+    start_collection_async, run_collection_sync, get_live_job_status, default_target_date_iso,
+)
+from app.site_learner import learn_site
+from app.scheduler_service import start_scheduler, stop_scheduler, reconfigure_scheduler, get_scheduler_status
+from app.log_manager import setup_logging, get_logger, read_logs, clear_logs
+
+BRT = ZoneInfo(TIMEZONE_NAME)
+setup_logging()
+logger = get_logger("API")
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    init_database()
+    ensure_default_admin()
+    start_scheduler()
+    logger.info(f"{APP_TITLE} v{APP_VERSION} iniciado na porta {PORT}.")
+    yield
+    stop_scheduler()
+    logger.info(f"{APP_TITLE} encerrado.")
+
+
+app = FastAPI(title=APP_TITLE, version=APP_VERSION, lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Exceção não tratada em {request.url.path}: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"success": False, "detail": "Erro interno ao processar a solicitação. Consulte a aba de Logs."},
+    )
+
+
+# --- Dependências de Autenticação / RBAC ---
+
+def _extract_token(authorization: Optional[str], token_query: Optional[str] = None) -> str:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    if token_query:
+        return token_query.strip()
+    return ""
+
+
+def get_current_user(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    tok = _extract_token(authorization, token)
+    sess = validate_session(tok)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sessão expirada ou não autenticada.")
+    return sess
+
+
+def require_operator(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("role") not in ("admin", "operador"):
+        raise HTTPException(status_code=403, detail="Permissão insuficiente. Requer perfil Operador ou Administrador.")
+    return user
+
+
+def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Acesso restrito a Administradores.")
+    return user
+
+
+# --- Modelos Pydantic ---
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class EventPayload(BaseModel):
+    event_date: str
+    broadcaster: str
+    event_time: str = "00:00"
+    home_team: str
+    away_team: str = ""
+    championship: str
+    source_name: str = "Cadastro Manual"
+    source_url: str = ""
+    is_reviewed: bool = True
+
+
+class CollectRunRequest(BaseModel):
+    target_date: Optional[str] = None
+    source_slugs: Optional[List[str]] = None
+    sync: bool = False
+
+
+class SiteLearnRequest(BaseModel):
+    url: str
+    user_instruction: str = ""
+    default_broadcaster: str = ""
+    default_prefix: str = ""
+    force_visible: bool = False
+    feedback: str = ""
+    previous_recipe: Optional[Dict[str, Any]] = None
+
+
+class SiteSaveRequest(BaseModel):
+    name: str
+    url: str
+    default_broadcaster: str = ""
+    default_prefix: str = ""
+    description: str = ""
+    user_instruction: str = ""
+    recipe: Dict[str, Any]
+    import_preview_events: Optional[List[Dict[str, Any]]] = None
+    source_id: Optional[int] = None
+
+
+class SourceUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    url: Optional[str] = None
+    is_active: Optional[bool] = None
+    default_broadcaster: Optional[str] = None
+    default_prefix: Optional[str] = None
+    description: Optional[str] = None
+    recipe: Optional[Dict[str, Any]] = None
+
+
+class YouTubeChannelRequest(BaseModel):
+    channel_id: str
+    name: str
+    broadcaster: str
+    default_prefix: str = ""
+    is_active: bool = True
+
+
+class PrefixRequest(BaseModel):
+    code: str
+    modality: str
+    color: str = "#3b82f6"
+    is_individual: bool = False
+    examples: str = ""
+    keywords: str = ""
+
+
+class AliasRequest(BaseModel):
+    alias: str
+    canonical: str
+
+
+class UserCreateRequest(BaseModel):
+    username: str
+    full_name: str = ""
+    email: str = ""
+    role: str = "operador"
+    auth_type: str = "ldap"
+    password: str = ""
+
+
+class UserUpdateRequest(BaseModel):
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
+    new_password: Optional[str] = None
+
+
+# --- Health & Info ---
+
+@app.get("/api/health")
+def api_health():
+    info = load_version_info()
+    return {
+        "status": "ok",
+        "service": "GradeEsportiva",
+        "version": info.get("version", APP_VERSION),
+        "port": PORT,
+        "timestamp": datetime.now(BRT).isoformat(),
+        "scheduler": get_scheduler_status(),
+    }
+
+
+# --- Autenticação ---
+
+@app.post("/api/auth/login")
+def api_login(req: LoginRequest):
+    user = authenticate_user(req.username, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Usuário ou senha inválidos (AD / Local).")
+    token = create_session(user["username"], user["role"])
+    return {
+        "success": True,
+        "token": token,
+        "user": {
+            "username": user["username"],
+            "full_name": user["full_name"],
+            "email": user.get("email", ""),
+            "role": user["role"],
+            "auth_type": user["auth_type"],
+        },
+    }
+
+
+@app.post("/api/auth/logout")
+def api_logout(authorization: Optional[str] = Header(default=None)):
+    tok = _extract_token(authorization)
+    revoke_session(tok)
+    return {"success": True}
+
+
+@app.get("/api/auth/me")
+def api_me(user: Dict[str, Any] = Depends(get_current_user)):
+    return {
+        "success": True,
+        "user": {
+            "username": user["username"],
+            "full_name": user["full_name"],
+            "email": user.get("email", ""),
+            "role": user["role"],
+            "auth_type": user.get("auth_type", "local"),
+        },
+        "version": load_version_info(),
+    }
+
+
+# --- Consulta Auxiliar de Eventos Filtrados ---
+
+def _query_events(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    broadcaster: Optional[str] = None,
+    prefix: Optional[str] = None,
+    championship: Optional[str] = None,
+    source: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 500,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    clauses = ["1=1"]
+    params: List[Any] = []
+
+    if date_from:
+        clauses.append("event_date_iso >= ?")
+        params.append(date_from)
+    if date_to:
+        clauses.append("event_date_iso <= ?")
+        params.append(date_to)
+    if broadcaster and broadcaster != "ALL":
+        clauses.append("broadcaster = ?")
+        params.append(broadcaster)
+    if prefix and prefix != "ALL":
+        clauses.append("prefix_code = ?")
+        params.append(prefix.upper())
+    if championship and championship != "ALL":
+        clauses.append("championship LIKE ?")
+        params.append(f"%{championship}%")
+    if source and source != "ALL":
+        clauses.append("(source_slug = ? OR source_name = ?)")
+        params.extend([source, source])
+    if search:
+        q = f"%{search.strip()}%"
+        clauses.append("(home_team LIKE ? OR away_team LIKE ? OR championship LIKE ? OR broadcaster LIKE ? OR raw_title LIKE ?)")
+        params.extend([q, q, q, q, q])
+
+    where_sql = " AND ".join(clauses)
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params).fetchone()[0]
+        rows = conn.execute(
+            f"""SELECT * FROM events WHERE {where_sql}
+                ORDER BY event_date_iso DESC, event_time ASC, broadcaster ASC
+                LIMIT ? OFFSET ?""",
+            params + [limit, offset],
+        ).fetchall()
+    return {"total": total, "events": [dict(r) for r in rows]}
+
+
+# --- Dashboard & Analytics ---
+
+@app.get("/api/dashboard/summary")
+def api_dashboard_summary(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    d_default = default_target_date_iso()
+    df = date_from or d_default
+    dt = date_to or df
+
+    with get_conn() as conn:
+        # Eventos no período
+        ev_rows = conn.execute(
+            "SELECT * FROM events WHERE event_date_iso >= ? AND event_date_iso <= ?",
+            (df, dt),
+        ).fetchall()
+        events = [dict(r) for r in ev_rows]
+
+        # Contagem total na base
+        total_db = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+        # Saúde das fontes
+        src_rows = conn.execute("SELECT * FROM sources ORDER BY id ASC").fetchall()
+        sources = [dict(r) for r in src_rows]
+        active_sources = [s for s in sources if s["is_active"]]
+        ok_sources = [s for s in active_sources if s["last_status"] in ("ok", "never")]
+
+        # Últimos jobs e total de duplicatas bloqueadas
+        last_job_row = conn.execute("SELECT * FROM collection_jobs ORDER BY id DESC LIMIT 1").fetchone()
+        dup_sum = conn.execute("SELECT COALESCE(SUM(duplicates_skipped), 0) FROM collection_jobs").fetchone()[0]
+
+        # Cores dos prefixos
+        pref_rows = conn.execute("SELECT code, modality, color FROM prefix_dictionary").fetchall()
+        pref_meta = {r["code"]: {"modality": r["modality"], "color": r["color"]} for r in pref_rows}
+
+        # Volume diário últimos 14 dias
+        since_14 = (datetime.now(BRT) - timedelta(days=13)).strftime("%Y-%m-%d")
+        daily_rows = conn.execute(
+            """SELECT event_date_iso, event_date, COUNT(*) as cnt
+               FROM events WHERE event_date_iso >= ?
+               GROUP BY event_date_iso ORDER BY event_date_iso ASC""",
+            (since_14,),
+        ).fetchall()
+
+        # Listas distintas para selects de filtro
+        all_broadcasters = [r[0] for r in conn.execute("SELECT DISTINCT broadcaster FROM events ORDER BY broadcaster ASC").fetchall()]
+        all_prefixes = [r[0] for r in conn.execute("SELECT DISTINCT prefix_code FROM events ORDER BY prefix_code ASC").fetchall()]
+
+    # Agregações analíticas do período
+    by_broadcaster: Dict[str, int] = {}
+    by_prefix: Dict[str, int] = {}
+    by_hour: Dict[str, int] = {f"{h:02d}h": 0 for h in range(24)}
+
+    for ev in events:
+        bc = ev["broadcaster"] or "A Definir"
+        by_broadcaster[bc] = by_broadcaster.get(bc, 0) + 1
+        pr = ev["prefix_code"] or "FUT"
+        by_prefix[pr] = by_prefix.get(pr, 0) + 1
+        hr = (ev["event_time"] or "00:00")[:2]
+        hk = f"{hr}h"
+        if hk in by_hour:
+            by_hour[hk] += 1
+
+    top_broadcasters = sorted(by_broadcaster.items(), key=lambda x: x[1], reverse=True)[:10]
+    modality_dist = [
+        {
+            "code": code,
+            "modality": pref_meta.get(code, {}).get("modality", code),
+            "color": pref_meta.get(code, {}).get("color", "#3b82f6"),
+            "count": cnt,
+        }
+        for code, cnt in sorted(by_prefix.items(), key=lambda x: x[1], reverse=True)
+    ]
+
+    settings = get_all_settings()
+    return {
+        "success": True,
+        "period": {"date_from": df, "date_to": dt, "default_d1": d_default},
+        "kpis": {
+            "period_events": len(events),
+            "total_db_events": total_db,
+            "active_broadcasters": len(by_broadcaster),
+            "active_modalities": len(by_prefix),
+            "sources_active": len(active_sources),
+            "sources_healthy": len(ok_sources),
+            "sources_relearn": sum(1 for s in active_sources if s.get("needs_relearn")),
+            "duplicates_blocked": int(dup_sum or 0),
+        },
+        "charts": {
+            "top_broadcasters": [{"label": k, "count": v} for k, v in top_broadcasters],
+            "modalities": modality_dist,
+            "hourly_peaks": [{"hour": k, "count": v} for k, v in by_hour.items()],
+            "daily_trend": [{"date_iso": r["event_date_iso"], "date": r["event_date"], "count": r["cnt"]} for r in daily_rows],
+        },
+        "filters": {
+            "broadcasters": all_broadcasters,
+            "prefixes": all_prefixes,
+        },
+        "scheduler": get_scheduler_status(),
+        "headless_mode": bool(settings.get("headless_mode", True)),
+        "last_job": dict(last_job_row) if last_job_row else None,
+    }
+
+
+# --- CRUD Eventos Canônicos ---
+
+@app.get("/api/events")
+def api_list_events(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    broadcaster: Optional[str] = None,
+    prefix: Optional[str] = None,
+    championship: Optional[str] = None,
+    source: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = Query(default=500, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    data = _query_events(date_from, date_to, broadcaster, prefix, championship, source, search, limit, offset)
+    return {"success": True, **data}
+
+
+@app.post("/api/events")
+def api_create_event(payload: EventPayload, user: Dict[str, Any] = Depends(require_operator)):
+    norm = normalize_event_record(
+        {
+            "DATA": payload.event_date,
+            "EMISSORA": payload.broadcaster,
+            "HORA": payload.event_time,
+            "TIME CASA": payload.home_team,
+            "TIME VISITANTE": payload.away_team,
+            "CAMPEONATO": payload.championship,
+            "source_url": payload.source_url,
+        },
+        source_slug="manual",
+        source_name=payload.source_name or "Cadastro Manual",
+    )
+    if not norm:
+        raise HTTPException(status_code=400, detail="Dados do evento insuficientes (TIME CASA obrigatório).")
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        exists = conn.execute("SELECT id FROM events WHERE dedup_key = ?", (norm["dedup_key"],)).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="Evento duplicado já existe na base para a mesma DATA, HORA, TIME CASA e EMISSORA.")
+        cur = conn.execute(
+            """INSERT INTO events
+               (event_date, event_date_iso, broadcaster, event_time, home_team, away_team,
+                championship, prefix_code, source_slug, source_name, source_url, raw_title,
+                dedup_key, is_reviewed, is_manual, created_at, updated_at, updated_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
+            (
+                norm["event_date"], norm["event_date_iso"], norm["broadcaster"], norm["event_time"],
+                norm["home_team"], norm["away_team"], norm["championship"], norm["prefix_code"],
+                payload.source_name or "Cadastro Manual", norm["source_url"], norm["raw_title"],
+                norm["dedup_key"], 1 if payload.is_reviewed else 0, now, now, user["username"],
+            ),
+        )
+        created = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+    logger.info(f"Evento manual #{cur.lastrowid} criado por {user['username']}: {norm['home_team']} x {norm['away_team']} ({norm['broadcaster']}).")
+    return {"success": True, "event": dict(created)}
+
+
+@app.put("/api/events/{event_id}")
+def api_update_event(event_id: int, payload: EventPayload, user: Dict[str, Any] = Depends(require_operator)):
+    norm = normalize_event_record(
+        {
+            "DATA": payload.event_date,
+            "EMISSORA": payload.broadcaster,
+            "HORA": payload.event_time,
+            "TIME CASA": payload.home_team,
+            "TIME VISITANTE": payload.away_team,
+            "CAMPEONATO": payload.championship,
+            "source_url": payload.source_url,
+        }
+    )
+    if not norm:
+        raise HTTPException(status_code=400, detail="TIME CASA é obrigatório.")
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Evento não encontrado.")
+        conflict = conn.execute("SELECT id FROM events WHERE dedup_key = ? AND id != ?", (norm["dedup_key"], event_id)).fetchone()
+        if conflict:
+            raise HTTPException(status_code=409, detail="Já existe outro registro com a mesma chave (DATA, HORA, TIME CASA, EMISSORA).")
+
+        conn.execute(
+            """UPDATE events
+               SET event_date = ?, event_date_iso = ?, broadcaster = ?, event_time = ?,
+                   home_team = ?, away_team = ?, championship = ?, prefix_code = ?,
+                   source_url = ?, dedup_key = ?, is_reviewed = ?, updated_at = ?, updated_by = ?
+               WHERE id = ?""",
+            (
+                norm["event_date"], norm["event_date_iso"], norm["broadcaster"], norm["event_time"],
+                norm["home_team"], norm["away_team"], norm["championship"], norm["prefix_code"],
+                payload.source_url or existing["source_url"], norm["dedup_key"],
+                1 if payload.is_reviewed else 0, now, user["username"], event_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+    logger.info(f"Evento #{event_id} atualizado por {user['username']}.")
+    return {"success": True, "event": dict(updated)}
+
+
+@app.delete("/api/events/{event_id}")
+def api_delete_event(event_id: int, user: Dict[str, Any] = Depends(require_operator)):
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Evento não encontrado.")
+    logger.info(f"Evento #{event_id} excluído por {user['username']}.")
+    return {"success": True}
+
+
+# --- Coleta Manual / Status / Histórico ---
+
+@app.post("/api/collect/run")
+def api_run_collection(req: CollectRunRequest, user: Dict[str, Any] = Depends(require_operator)):
+    target_date = req.target_date or default_target_date_iso()
+    if req.sync:
+        res = run_collection_sync(
+            target_date_iso=target_date,
+            source_slugs=req.source_slugs,
+            trigger_type="manual",
+            triggered_by=user["username"],
+        )
+        return {"success": True, "job_id": res.get("id"), "job": res}
+    job_id = start_collection_async(
+        target_date_iso=target_date,
+        source_slugs=req.source_slugs,
+        trigger_type="manual",
+        triggered_by=user["username"],
+    )
+    return {"success": True, "job_id": job_id, "target_date": target_date}
+
+
+@app.get("/api/collect/status/{job_id}")
+def api_collect_status(job_id: int, user: Dict[str, Any] = Depends(get_current_user)):
+    job = get_live_job_status(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job de coleta não encontrado.")
+    return {"success": True, "job": job}
+
+
+@app.get("/api/collect/jobs")
+def api_collect_jobs(limit: int = Query(default=30, ge=1, le=200), user: Dict[str, Any] = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM collection_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    jobs = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["summary"] = json.loads(d.get("summary_json") or "{}")
+        except Exception:
+            d["summary"] = {}
+        jobs.append(d)
+    return {"success": True, "jobs": jobs}
+
+
+# --- Exportação Excel Canônica ---
+
+@app.get("/api/export/excel")
+def api_export_excel(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    broadcaster: Optional[str] = None,
+    prefix: Optional[str] = None,
+    search: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    data = _query_events(date_from, date_to, broadcaster, prefix, None, None, search, limit=50000, offset=0)
+    xlsx_bytes = build_canonical_workbook_bytes(data["events"])
+    label = date_from or datetime.now(BRT).strftime("%Y-%m-%d")
+    if date_to and date_to != date_from:
+        label = f"{label}_a_{date_to}"
+    filename = f"Grade_Esportiva_{label}.xlsx"
+    logger.info(f"Exportação Excel ({len(data['events'])} registros) gerada por {user['username']}: {filename}")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/export/append-master")
+def api_export_append_master(
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_operator),
+):
+    settings = get_all_settings()
+    file_path = (body.get("file_path") or settings.get("excel_master_path") or "").strip()
+    if not file_path:
+        raise HTTPException(status_code=400, detail="Configure o caminho da planilha mestre (Pasta1.xlsx) em Configurações ou informe no modal.")
+
+    data = _query_events(
+        date_from=body.get("date_from"),
+        date_to=body.get("date_to"),
+        broadcaster=body.get("broadcaster"),
+        prefix=body.get("prefix"),
+        search=body.get("search"),
+        limit=50000,
+    )
+    stats = append_events_to_file(
+        file_path,
+        data["events"],
+        create_backup=bool(settings.get("excel_auto_backup", True)),
+    )
+    return {"success": True, **stats}
+
+
+@app.post("/api/export/append-upload")
+async def api_export_append_upload(
+    file: UploadFile = File(...),
+    date_from: Optional[str] = Form(default=None),
+    date_to: Optional[str] = Form(default=None),
+    broadcaster: Optional[str] = Form(default=None),
+    prefix: Optional[str] = Form(default=None),
+    search: Optional[str] = Form(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Envie um arquivo Excel válido (.xlsx).")
+    raw_bytes = await file.read()
+    data = _query_events(date_from, date_to, broadcaster, prefix, None, None, search, limit=50000)
+    try:
+        out_bytes, stats = append_events_to_bytes(raw_bytes, data["events"])
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Erro ao processar planilha enviada: {exc}")
+
+    out_name = Path(file.filename).stem + "_atualizada.xlsx"
+    logger.info(f"Append via upload por {user['username']}: +{stats['appended']} novos, {stats['duplicates_skipped']} duplicatas.")
+    return Response(
+        content=out_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "X-Grade-Appended": str(stats["appended"]),
+            "X-Grade-Duplicates": str(stats["duplicates_skipped"]),
+        },
+    )
+
+
+@app.post("/api/export/validate-path")
+def api_validate_excel_path(body: Dict[str, Any], user: Dict[str, Any] = Depends(require_operator)):
+    return validate_master_excel_path(body.get("file_path", ""))
+
+
+# --- Fontes Oficiais & Site Learner Studio ---
+
+@app.get("/api/sources")
+def api_list_sources(user: Dict[str, Any] = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM sources ORDER BY is_builtin DESC, id ASC").fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["recipe"] = json.loads(d.get("recipe_json") or "{}")
+        except Exception:
+            d["recipe"] = {}
+        result.append(d)
+    return {"success": True, "sources": result}
+
+
+@app.put("/api/sources/{source_id}")
+def api_update_source(source_id: int, req: SourceUpdateRequest, user: Dict[str, Any] = Depends(require_operator)):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        src = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Fonte não encontrada.")
+        conn.execute(
+            """UPDATE sources
+               SET name = ?, url = ?, is_active = ?, default_broadcaster = ?,
+                   default_prefix = ?, description = ?, recipe_json = ?,
+                   needs_relearn = 0, updated_at = ?
+               WHERE id = ?""",
+            (
+                req.name if req.name is not None else src["name"],
+                req.url if req.url is not None else src["url"],
+                (1 if req.is_active else 0) if req.is_active is not None else src["is_active"],
+                req.default_broadcaster if req.default_broadcaster is not None else src["default_broadcaster"],
+                req.default_prefix if req.default_prefix is not None else src["default_prefix"],
+                req.description if req.description is not None else src["description"],
+                json.dumps(req.recipe, ensure_ascii=False) if req.recipe is not None else src["recipe_json"],
+                now, source_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+    return {"success": True, "source": dict(updated)}
+
+
+@app.delete("/api/sources/{source_id}")
+def api_delete_source(source_id: int, user: Dict[str, Any] = Depends(require_operator)):
+    with get_conn() as conn:
+        src = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Fonte não encontrada.")
+        if src["is_builtin"]:
+            raise HTTPException(status_code=400, detail="Conectores oficiais nativos não podem ser excluídos; você pode apenas pausá-los.")
+        conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+    logger.info(f"Fonte aprendida '{src['name']}' removida por {user['username']}.")
+    return {"success": True}
+
+
+@app.post("/api/sources/{source_id}/test")
+def api_test_source(source_id: int, body: Dict[str, Any] = {}, user: Dict[str, Any] = Depends(require_operator)):
+    with get_conn() as conn:
+        src = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Fonte não encontrada.")
+    target_date = body.get("target_date") or default_target_date_iso()
+    job = run_collection_sync(
+        target_date_iso=target_date,
+        source_slugs=[src["slug"]],
+        trigger_type="test_source",
+        triggered_by=user["username"],
+    )
+    return {"success": True, "job": job}
+
+
+@app.post("/api/site-learner/analyze")
+def api_site_learner_analyze(req: SiteLearnRequest, user: Dict[str, Any] = Depends(require_operator)):
+    result = learn_site(
+        url=req.url,
+        user_instruction=req.user_instruction,
+        default_broadcaster=req.default_broadcaster,
+        default_prefix=req.default_prefix,
+        force_visible=req.force_visible,
+        feedback=req.feedback,
+        previous_recipe=req.previous_recipe,
+        operator=user["username"],
+    )
+    return result
+
+
+@app.post("/api/site-learner/save")
+def api_site_learner_save(req: SiteSaveRequest, user: Dict[str, Any] = Depends(require_operator)):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    clean_name = req.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Informe um nome para a nova fonte oficial.")
+
+    recipe_str = json.dumps(req.recipe, ensure_ascii=False)
+    slug_base = re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_") or "site_oficial"
+
+    with get_conn() as conn:
+        if req.source_id:
+            existing = conn.execute("SELECT * FROM sources WHERE id = ?", (req.source_id,)).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Fonte para atualização não encontrada.")
+            conn.execute(
+                """UPDATE sources
+                   SET name = ?, url = ?, default_broadcaster = ?, default_prefix = ?,
+                       description = ?, user_instruction = ?, recipe_json = ?,
+                       is_active = 1, needs_relearn = 0, updated_at = ?
+                   WHERE id = ?""",
+                (
+                    clean_name, req.url.strip(), req.default_broadcaster.strip(),
+                    req.default_prefix.strip().upper(), req.description.strip(),
+                    req.user_instruction.strip(), recipe_str, now, req.source_id,
+                ),
+            )
+            src_row = conn.execute("SELECT * FROM sources WHERE id = ?", (req.source_id,)).fetchone()
+            slug = src_row["slug"]
+        else:
+            slug = f"custom_{slug_base}"
+            suffix = 1
+            while conn.execute("SELECT id FROM sources WHERE slug = ?", (slug,)).fetchone():
+                suffix += 1
+                slug = f"custom_{slug_base}_{suffix}"
+            cur = conn.execute(
+                """INSERT INTO sources
+                   (slug, name, source_type, url, default_broadcaster, default_prefix,
+                    description, user_instruction, recipe_json, is_official, is_builtin,
+                    is_active, last_status, created_at, updated_at)
+                   VALUES (?, ?, 'learned_recipe', ?, ?, ?, ?, ?, ?, 1, 0, 1, 'ok', ?, ?)""",
+                (
+                    slug, clean_name, req.url.strip(), req.default_broadcaster.strip(),
+                    req.default_prefix.strip().upper(),
+                    req.description.strip() or f"Fonte oficial aprendida via Site Learner ({req.recipe.get('strategy', 'recipe')}).",
+                    req.user_instruction.strip(), recipe_str, now, now,
+                ),
+            )
+            src_row = conn.execute("SELECT * FROM sources WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+    imported_count = 0
+    if req.import_preview_events:
+        from app.collectors.orchestrator import _insert_normalized_events
+        to_insert = []
+        for ev in req.import_preview_events:
+            norm = normalize_event_record(
+                ev,
+                default_broadcaster=req.default_broadcaster,
+                default_prefix=req.default_prefix,
+                source_slug=slug,
+                source_name=clean_name,
+            )
+            if norm:
+                to_insert.append(norm)
+        stats = _insert_normalized_events(to_insert, actor=user["username"])
+        imported_count = stats["inserted"]
+
+    logger.info(f"Nova fonte oficial '{clean_name}' salva por {user['username']} (importados agora: {imported_count}).")
+    return {"success": True, "source": dict(src_row), "imported_now": imported_count}
+
+
+# --- Canais Oficiais YouTube ---
+
+@app.get("/api/youtube/channels")
+def api_list_yt_channels(user: Dict[str, Any] = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM youtube_channels ORDER BY id ASC").fetchall()
+    return {"success": True, "channels": [dict(r) for r in rows]}
+
+
+@app.post("/api/youtube/channels")
+def api_add_yt_channel(req: YouTubeChannelRequest, user: Dict[str, Any] = Depends(require_operator)):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        try:
+            cur = conn.execute(
+                """INSERT INTO youtube_channels (channel_id, name, broadcaster, default_prefix, is_active, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (req.channel_id.strip(), req.name.strip(), req.broadcaster.strip(), req.default_prefix.strip().upper(), 1 if req.is_active else 0, now),
+            )
+            row = conn.execute("SELECT * FROM youtube_channels WHERE id = ?", (cur.lastrowid,)).fetchone()
+        except Exception:
+            raise HTTPException(status_code=409, detail="Este Channel ID do YouTube já está cadastrado.")
+    logger.info(f"Canal YouTube oficial adicionado por {user['username']}: {req.name} ({req.channel_id}).")
+    return {"success": True, "channel": dict(row)}
+
+
+@app.delete("/api/youtube/channels/{ch_id}")
+def api_delete_yt_channel(ch_id: int, user: Dict[str, Any] = Depends(require_operator)):
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM youtube_channels WHERE id = ?", (ch_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Canal YouTube não encontrado.")
+    return {"success": True}
+
+
+# --- Central de Logs ---
+
+@app.get("/api/logs")
+def api_get_logs(
+    limit: int = Query(default=200, ge=10, le=1000),
+    severity: Optional[str] = None,
+    module: Optional[str] = None,
+    search: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    data = read_logs(limit=limit, severity=severity, module=module, search=search)
+    return {"success": True, **data}
+
+
+@app.get("/api/logs/download")
+def api_download_logs(user: Dict[str, Any] = Depends(get_current_user)):
+    if not LOG_FILE.exists():
+        LOG_FILE.write_text("", encoding="utf-8")
+    return FileResponse(str(LOG_FILE), media_type="text/plain", filename="grade_esportiva.log")
+
+
+@app.post("/api/logs/clear")
+def api_clear_logs(user: Dict[str, Any] = Depends(require_admin)):
+    clear_logs()
+    return {"success": True}
+
+
+# --- Configurações, APIs, Prefixos e Aliases ---
+
+@app.get("/api/settings")
+def api_get_settings(user: Dict[str, Any] = Depends(get_current_user)):
+    settings = get_all_settings()
+    yt_key = get_youtube_api_key()
+    return {
+        "success": True,
+        "settings": settings,
+        "secrets": {
+            "youtube_configured": bool(yt_key),
+            "youtube_api_key_masked": mask_secret(yt_key),
+            "gemini": get_ai_usage_summary(),
+        },
+        "scheduler": get_scheduler_status(),
+    }
+
+
+@app.put("/api/settings")
+def api_update_settings(body: Dict[str, Any], user: Dict[str, Any] = Depends(require_admin)):
+    if "youtube_api_key" in body:
+        set_youtube_api_key(body.pop("youtube_api_key"))
+    if "gemini_api_key" in body:
+        set_gemini_key(body.pop("gemini_api_key"))
+
+    updated = update_settings(body)
+    reconfigure_scheduler()
+    logger.info(
+        f"Configurações atualizadas por {user['username']} "
+        f"(headless={updated.get('headless_mode')}, agendamento={updated.get('schedule_enabled')}@{updated.get('schedule_time')})."
+    )
+    return {
+        "success": True,
+        "settings": updated,
+        "scheduler": get_scheduler_status(),
+        "secrets": {
+            "youtube_configured": bool(get_youtube_api_key()),
+            "youtube_api_key_masked": mask_secret(get_youtube_api_key()),
+            "gemini": get_ai_usage_summary(),
+        },
+    }
+
+
+@app.post("/api/settings/test-youtube")
+def api_test_youtube(body: Dict[str, Any] = {}, user: Dict[str, Any] = Depends(require_admin)):
+    return test_youtube_api_key(body.get("api_key", ""))
+
+
+@app.post("/api/settings/test-gemini")
+def api_test_gemini(body: Dict[str, Any] = {}, user: Dict[str, Any] = Depends(require_admin)):
+    return test_gemini_connection(body.get("api_key"), body.get("model"))
+
+
+@app.get("/api/prefixes")
+def api_list_prefixes(user: Dict[str, Any] = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM prefix_dictionary ORDER BY code ASC").fetchall()
+    return {"success": True, "prefixes": [dict(r) for r in rows]}
+
+
+@app.post("/api/prefixes")
+def api_upsert_prefix(req: PrefixRequest, user: Dict[str, Any] = Depends(require_admin)):
+    code = req.code.strip().upper()[:8]
+    if not code:
+        raise HTTPException(status_code=400, detail="Código do prefixo inválido.")
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO prefix_dictionary (code, modality, color, is_individual, examples, keywords)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(code) DO UPDATE SET
+                 modality=excluded.modality, color=excluded.color,
+                 is_individual=excluded.is_individual, examples=excluded.examples, keywords=excluded.keywords""",
+            (code, req.modality.strip(), req.color.strip(), 1 if req.is_individual else 0, req.examples.strip(), req.keywords.strip()),
+        )
+    logger.info(f"Prefixo canônico '{code}' salvo por {user['username']}.")
+    return {"success": True}
+
+
+@app.delete("/api/prefixes/{code}")
+def api_delete_prefix(code: str, user: Dict[str, Any] = Depends(require_admin)):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM prefix_dictionary WHERE UPPER(code) = UPPER(?)", (code,))
+    return {"success": True}
+
+
+@app.get("/api/aliases")
+def api_list_aliases(user: Dict[str, Any] = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM broadcaster_aliases ORDER BY canonical ASC, alias ASC").fetchall()
+    return {"success": True, "aliases": [dict(r) for r in rows]}
+
+
+@app.post("/api/aliases")
+def api_upsert_alias(req: AliasRequest, user: Dict[str, Any] = Depends(require_admin)):
+    al = req.alias.strip().lower()
+    can = req.canonical.strip()
+    if not al or not can:
+        raise HTTPException(status_code=400, detail="Informe o alias e o nome canônico da emissora.")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO broadcaster_aliases (alias, canonical) VALUES (?, ?) ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical",
+            (al, can),
+        )
+    return {"success": True}
+
+
+@app.delete("/api/aliases/{alias}")
+def api_delete_alias(alias: str, user: Dict[str, Any] = Depends(require_admin)):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM broadcaster_aliases WHERE LOWER(alias) = LOWER(?)", (alias,))
+    return {"success": True}
+
+
+# --- Active Directory (LDAP) & Usuários ---
+
+@app.get("/api/ldap/config")
+def api_get_ldap(user: Dict[str, Any] = Depends(require_admin)):
+    return {"success": True, "config": get_ldap_config(mask_password=True)}
+
+
+@app.put("/api/ldap/config")
+def api_save_ldap(body: Dict[str, Any], user: Dict[str, Any] = Depends(require_admin)):
+    ok = save_ldap_config(body)
+    return {"success": ok, "config": get_ldap_config(mask_password=True)}
+
+
+@app.post("/api/ldap/test")
+def api_test_ldap(body: Dict[str, Any] = {}, user: Dict[str, Any] = Depends(require_admin)):
+    return test_ldap_connection(body or None)
+
+
+@app.get("/api/ldap/search")
+def api_search_ldap(q: str = Query(default=""), user: Dict[str, Any] = Depends(require_admin)):
+    return {"success": True, "results": search_ldap_directory(q)}
+
+
+@app.get("/api/users")
+def api_get_users(user: Dict[str, Any] = Depends(require_admin)):
+    return {"success": True, "users": list_users()}
+
+
+@app.post("/api/users")
+def api_create_user(req: UserCreateRequest, user: Dict[str, Any] = Depends(require_admin)):
+    try:
+        created = create_user(req.username, req.full_name, req.email, req.role, req.auth_type, req.password)
+        return {"success": True, "user": created}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/users/{user_id}")
+def api_update_user(user_id: int, req: UserUpdateRequest, user: Dict[str, Any] = Depends(require_admin)):
+    ok = update_user(user_id, req.role, req.is_active, req.new_password)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    return {"success": True}
+
+
+# --- Arquivos Estáticos & SPA ---
+
+STATIC_DIR = APP_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def serve_spa():
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        return JSONResponse({"status": "GradeEsportiva API online", "docs": "/docs"})
+    return FileResponse(str(index_file))

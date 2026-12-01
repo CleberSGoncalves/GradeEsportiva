@@ -1,0 +1,392 @@
+# app/normalizer.py
+"""
+Motor de Normalização Canônica e Deduplicação da Grade Esportiva.
+Garante aderência estrita às 6 colunas canônicas do Blueprint, aplica o Dicionário
+de Prefixos de Modalidade (FUT, VOL, FSA, BAS, MTC, AUT, SRF, VOP, SKT, TEN/TEM, TEP, TMS),
+normaliza emissoras via aliases e calcula a chave composta de deduplicação:
+(DATA, HORA, TIME CASA, EMISSORA).
+"""
+import re
+import unicodedata
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from typing import Dict, Any, List, Optional, Tuple
+
+from app.config import TIMEZONE_NAME
+from app.database import get_conn, DEFAULT_PREFIXES, DEFAULT_BROADCASTER_ALIASES
+
+BRT = ZoneInfo(TIMEZONE_NAME)
+
+MATCH_SPLIT_RE = re.compile(
+    r"\s+(?:x|X|vs\.?|VS\.?|v\.|contra)\s+",
+)
+NOISE_SEGMENTS_RE = re.compile(
+    r"\b(?:ao\s+vivo|live|transmiss[aã]o|oficial|completo|melhores\s+momentos|hd|4k|com\s+imagens|rodada\s*\d*|jogo\s*\d*|fase\s+de\s+grupos)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_accents(text: str) -> str:
+    if not text:
+        return ""
+    nfkd = unicodedata.normalize("NFKD", str(text))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def normalize_slug(text: str) -> str:
+    clean = strip_accents(text or "").lower().strip()
+    clean = re.sub(r"[^a-z0-9]+", " ", clean)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def load_prefix_dictionary() -> List[Dict[str, Any]]:
+    try:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT * FROM prefix_dictionary ORDER BY code ASC").fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+    except Exception:
+        pass
+    return list(DEFAULT_PREFIXES)
+
+
+def load_broadcaster_aliases() -> Dict[str, str]:
+    aliases = {a["alias"].lower(): a["canonical"] for a in DEFAULT_BROADCASTER_ALIASES}
+    try:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT alias, canonical FROM broadcaster_aliases").fetchall()
+            for r in rows:
+                aliases[r["alias"].lower().strip()] = r["canonical"].strip()
+    except Exception:
+        pass
+    return aliases
+
+
+def normalize_broadcaster(raw: str) -> str:
+    if not raw:
+        return "A Definir"
+    text = re.sub(r"\s+", " ", str(raw)).strip()
+    if not text:
+        return "A Definir"
+    aliases = load_broadcaster_aliases()
+    low = text.lower()
+    if low in aliases:
+        return aliases[low]
+    slug = normalize_slug(text)
+    if slug in aliases:
+        return aliases[slug]
+    # Checa correspondência parcial exata para aliases conhecidos
+    for alias_key, canonical in aliases.items():
+        if low == alias_key:
+            return canonical
+    return text
+
+
+def normalize_date_and_time(
+    raw_date: Optional[str] = None,
+    raw_time: Optional[str] = None,
+    fallback_date: Optional[datetime] = None,
+) -> Tuple[str, str, str]:
+    """
+    Converte datas/horários diversos para:
+      - event_date: 'DD/MM/AAAA'
+      - event_date_iso: 'YYYY-MM-DD'
+      - event_time: 'HH:MM' (Horário de Brasília)
+    """
+    ref = fallback_date or (datetime.now(BRT) - timedelta(days=1))
+    dt_obj: Optional[datetime] = None
+    time_str = ""
+
+    raw_d = str(raw_date or "").strip()
+    raw_t = str(raw_time or "").strip()
+
+    # 1. ISO 8601 completo (ex: 2026-03-25T22:00:00Z ou 2026-03-25T19:00:00-03:00)
+    if raw_d and ("T" in raw_d or re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}", raw_d)):
+        try:
+            iso_norm = raw_d.replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(iso_norm)
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(BRT)
+            dt_obj = parsed
+            if not raw_t:
+                time_str = parsed.strftime("%H:%M")
+        except Exception:
+            pass
+
+    # 2. Formatos DD/MM/AAAA ou DD-MM-AAAA ou YYYY-MM-DD
+    if dt_obj is None and raw_d:
+        m_br = re.search(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})", raw_d)
+        m_iso = re.search(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})", raw_d)
+        m_short = re.search(r"\b(\d{1,2})[/.-](\d{1,2})\b", raw_d)
+        try:
+            if m_iso:
+                y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+                dt_obj = datetime(y, mo, d, tzinfo=BRT)
+            elif m_br:
+                d, mo, y = int(m_br.group(1)), int(m_br.group(2)), int(m_br.group(3))
+                if y < 100:
+                    y += 2000
+                dt_obj = datetime(y, mo, d, tzinfo=BRT)
+            elif m_short:
+                d, mo = int(m_short.group(1)), int(m_short.group(2))
+                dt_obj = datetime(ref.year, mo, d, tzinfo=BRT)
+        except ValueError:
+            dt_obj = None
+
+    if dt_obj is None:
+        dt_obj = ref
+
+    # 3. Extração do horário HH:MM
+    if raw_t:
+        if "T" in raw_t:
+            try:
+                parsed_t = datetime.fromisoformat(raw_t.replace("Z", "+00:00"))
+                if parsed_t.tzinfo is not None:
+                    parsed_t = parsed_t.astimezone(BRT)
+                time_str = parsed_t.strftime("%H:%M")
+            except Exception:
+                pass
+        if not time_str:
+            m_t = re.search(r"(\d{1,2})\s*[:hH]\s*(\d{2})", raw_t)
+            if m_t:
+                hh, mm = int(m_t.group(1)), int(m_t.group(2))
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    time_str = f"{hh:02d}:{mm:02d}"
+            else:
+                m_h = re.search(r"\b(\d{1,2})h\b", raw_t, re.IGNORECASE)
+                if m_h:
+                    hh = int(m_h.group(1))
+                    if 0 <= hh <= 23:
+                        time_str = f"{hh:02d}:00"
+
+    if not time_str and raw_d:
+        m_t2 = re.search(r"\b(\d{1,2})\s*[:hH]\s*(\d{2})\b", raw_d)
+        if m_t2:
+            hh, mm = int(m_t2.group(1)), int(m_t2.group(2))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                time_str = f"{hh:02d}:{mm:02d}"
+
+    if not time_str:
+        time_str = "00:00"
+
+    return dt_obj.strftime("%d/%m/%Y"), dt_obj.strftime("%Y-%m-%d"), time_str
+
+
+def infer_prefix_and_championship(
+    raw_championship: str,
+    context_text: str = "",
+    default_prefix: str = "",
+) -> Tuple[str, str, bool]:
+    """
+    Aplica o Dicionário de Prefixos Canônicos:
+      Retorna (prefix_code, canonical_championship, is_individual)
+      Exemplo: ('FUT', 'FUT BRASILEIRO A', False)
+    """
+    prefixes = load_prefix_dictionary()
+    prefix_map = {p["code"].upper(): p for p in prefixes}
+
+    comp_clean = re.sub(r"\s+", " ", str(raw_championship or "")).strip()
+    comp_upper = comp_clean.upper()
+
+    # 1. Verifica se já começa com um prefixo canônico válido
+    detected_code = ""
+    parts = comp_upper.split(" ", 1)
+    if parts and parts[0] in prefix_map:
+        detected_code = parts[0]
+        body = parts[1].strip() if len(parts) > 1 else ""
+    else:
+        body = comp_upper
+
+    # 2. Caso não tenha prefixo explícito, busca por palavras-chave no campeonato e no contexto
+    if not detected_code:
+        haystack = normalize_slug(f"{comp_clean} {context_text}")
+        best_code = ""
+        best_score = 0
+        for p in prefixes:
+            kws = [normalize_slug(k) for k in str(p.get("keywords", "")).split(",") if k.strip()]
+            score = 0
+            for kw in kws:
+                if kw and re.search(rf"\b{re.escape(kw)}\b", haystack):
+                    score += max(2, len(kw.split()) * 2)
+                elif kw and len(kw) >= 4 and kw in haystack:
+                    score += 1
+            if score > best_score:
+                best_score = score
+                best_code = p["code"].upper()
+        if best_code:
+            detected_code = best_code
+
+    # 3. Fallback para default_prefix da fonte ou FUT
+    if not detected_code:
+        dp = (default_prefix or "").upper().strip()
+        detected_code = dp if dp in prefix_map else "FUT"
+
+    # Normalização de nomes comuns brasileiros para padrão canônico conciso
+    body_norm = _beautify_competition_name(body, detected_code)
+    canonical = f"{detected_code} {body_norm}".strip() if body_norm else detected_code
+    is_individual = bool(prefix_map.get(detected_code, {}).get("is_individual", 0))
+    return detected_code, canonical, is_individual
+
+
+def _beautify_competition_name(body_upper: str, prefix_code: str) -> str:
+    b = re.sub(r"\s+", " ", (body_upper or "")).strip(" -|:/")
+    if not b:
+        return "COMPETICAO OFICIAL"
+    # Limpa redundâncias comuns
+    replacements = [
+        (r"^CAMPEONATO\s+BRASILEIRO\s+S[ÉE]RIE\s+([A-D])\b.*", r"BRASILEIRO \1"),
+        (r"^BRASILEIR[ÃA]O\s+(?:BETANO\s+|ASSA[ÍI]\s+|SUPERBET\s+)?S[ÉE]RIE\s+([A-D])\b.*", r"BRASILEIRO \1"),
+        (r"^BRASILEIR[ÃA]O\s+S[ÉE]RIE\s+([A-D])\b.*", r"BRASILEIRO \1"),
+        (r"^CAMPEONATO\s+PAULISTA\b.*", "PAULISTA"),
+        (r"^PAULIST[ÃA]O\b.*", "PAULISTA"),
+        (r"^CAMPEONATO\s+CARIOCA\b.*", "CARIOCA"),
+        (r"^CAMPEONATO\s+MINEIRO\b.*", "MINEIRO"),
+        (r"^CAMPEONATO\s+GA[ÚU]CHO\b.*", "GAUCHO"),
+        (r"^COPA\s+DO\s+BRASIL\b.*", "COPA DO BRASIL"),
+        (r"^COPA\s+LIBERTADORES\b.*", "LIBERTADORES"),
+        (r"^CONMEBOL\s+LIBERTADORES\b.*", "LIBERTADORES"),
+        (r"^COPA\s+SUL-?AMERICANA\b.*", "SUL-AMERICANA"),
+        (r"^SUPERLIGA\s+MASCULINA\b.*", "SUPERLIGA M"),
+        (r"^SUPERLIGA\s+FEMININA\b.*", "SUPERLIGA F"),
+        (r"^LIGA\s+NACIONAL\s+DE\s+FUTSAL\b.*", "LIGA NACIONAL"),
+        (r"^NOVO\s+BASQUETE\s+BRASIL\b.*", "NBB"),
+    ]
+    for pat, repl in replacements:
+        if re.match(pat, b):
+            b = re.sub(pat, repl, b)
+            break
+    # Remove ano isolado no fim apenas se o nome já é descritivo (ex: "BRASILEIRO A 2026" -> "BRASILEIRO A")
+    b = re.sub(r"\s+20\d{2}$", "", b).strip()
+    # Se começar repetindo o prefixo
+    if b.startswith(f"{prefix_code} "):
+        b = b[len(prefix_code) + 1:].strip()
+    return b or "COMPETICAO OFICIAL"
+
+
+def parse_match_title(title: str) -> Tuple[str, str, str]:
+    """
+    Decompõe títulos de transmissão (YouTube / EPG) em:
+      (home_team, away_team, inferred_competition)
+    Ex: "Corinthians x Palmeiras | Ao Vivo | Brasileirão Série A"
+      -> ("Corinthians", "Palmeiras", "Brasileirão Série A")
+    """
+    raw = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not raw:
+        return "", "", ""
+
+    segments = [s.strip() for s in re.split(r"\s*[|•—–]\s*|\s+-\s+", raw) if s.strip()]
+    match_seg = ""
+    other_segs: List[str] = []
+
+    for seg in segments:
+        if not match_seg and MATCH_SPLIT_RE.search(seg):
+            match_seg = seg
+        else:
+            cleaned = NOISE_SEGMENTS_RE.sub("", seg).strip(" -|:/()[]")
+            if cleaned:
+                other_segs.append(cleaned)
+
+    home, away = "", ""
+    if match_seg:
+        # Remove prefixos tipo "AO VIVO:" ou "JOGO 1:"
+        match_seg = re.sub(r"^(?:ao\s+vivo|live|transmiss[aã]o|jogo\s*\d*)\s*[:\-]\s*", "", match_seg, flags=re.IGNORECASE).strip()
+        parts = MATCH_SPLIT_RE.split(match_seg, maxsplit=1)
+        if len(parts) == 2:
+            home = _clean_team_name(parts[0])
+            away = _clean_team_name(parts[1])
+    else:
+        # Evento individual (Stock Car, Surfe, MotoGP, etc.)
+        first_clean = NOISE_SEGMENTS_RE.sub("", segments[0] if segments else raw).strip(" -|:/")
+        home = first_clean[:120]
+        away = ""
+
+    comp = " ".join(other_segs[:2]).strip()
+    return home, away, comp
+
+
+def _clean_team_name(name: str) -> str:
+    txt = NOISE_SEGMENTS_RE.sub("", str(name or ""))
+    txt = re.sub(r"[\[\(][^\]\)]*(?:ao vivo|live|hd|4k)[^\]\)]*[\]\)]", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"^\d+\s*[°ºª]?\s*[-:]\s*", "", txt)
+    txt = re.sub(r"\s+", " ", txt).strip(" -|:/•–—!?,.")
+    return txt[:120]
+
+
+def compute_dedup_key(event_date: str, event_time: str, home_team: str, broadcaster: str) -> str:
+    """Chave composta canônica do Blueprint: (DATA, HORA, TIME CASA, EMISSORA)."""
+    return "|".join([
+        (event_date or "").strip(),
+        (event_time or "00:00").strip(),
+        normalize_slug(home_team),
+        normalize_slug(broadcaster),
+    ])
+
+
+def normalize_event_record(
+    raw: Dict[str, Any],
+    default_broadcaster: str = "",
+    default_prefix: str = "",
+    fallback_date: Optional[datetime] = None,
+    source_slug: str = "",
+    source_name: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Converte qualquer registro bruto de conector para o dicionário canônico validado,
+    pronto para inserção no SQLite e exportação Excel.
+    """
+    raw_date = raw.get("DATA") or raw.get("event_date") or raw.get("date") or raw.get("start_time") or ""
+    raw_time = raw.get("HORA") or raw.get("event_time") or raw.get("time") or ""
+    raw_broadcaster = raw.get("EMISSORA") or raw.get("broadcaster") or raw.get("channel") or default_broadcaster
+    raw_home = raw.get("TIME CASA") or raw.get("home_team") or raw.get("home") or ""
+    raw_away = raw.get("TIME VISITANTE") or raw.get("away_team") or raw.get("away") or ""
+    raw_comp = raw.get("CAMPEONATO") or raw.get("championship") or raw.get("competition") or ""
+    raw_title = raw.get("raw_title") or raw.get("title") or ""
+
+    if not raw_home and raw_title:
+        parsed_h, parsed_a, parsed_c = parse_match_title(raw_title)
+        raw_home = parsed_h
+        if not raw_away:
+            raw_away = parsed_a
+        if not raw_comp:
+            raw_comp = parsed_c
+
+    home_team = _clean_team_name(raw_home)
+    away_team = _clean_team_name(raw_away)
+    if not home_team:
+        return None
+
+    event_date, event_date_iso, event_time = normalize_date_and_time(raw_date, raw_time, fallback_date=fallback_date)
+    broadcaster = normalize_broadcaster(raw_broadcaster)
+
+    prefix_code, canonical_comp, is_individual = infer_prefix_and_championship(
+        raw_comp,
+        context_text=f"{raw_title} {home_team} {away_team} {broadcaster}",
+        default_prefix=default_prefix,
+    )
+
+    if is_individual and away_team.lower() in ("", "-", "n/a", "tbd", "none", "null"):
+        away_team = ""
+
+    dedup_key = compute_dedup_key(event_date, event_time, home_team, broadcaster)
+
+    return {
+        "DATA": event_date,
+        "event_date": event_date,
+        "event_date_iso": event_date_iso,
+        "EMISSORA": broadcaster,
+        "broadcaster": broadcaster,
+        "HORA": event_time,
+        "event_time": event_time,
+        "TIME CASA": home_team,
+        "home_team": home_team,
+        "TIME VISITANTE": away_team,
+        "away_team": away_team,
+        "CAMPEONATO": canonical_comp,
+        "championship": canonical_comp,
+        "prefix_code": prefix_code,
+        "source_slug": raw.get("source_slug") or source_slug,
+        "source_name": raw.get("source_name") or source_name,
+        "source_url": str(raw.get("source_url") or raw.get("url") or "").strip(),
+        "raw_title": str(raw_title or f"{home_team} x {away_team}".strip(" x")).strip(),
+        "dedup_key": dedup_key,
+    }

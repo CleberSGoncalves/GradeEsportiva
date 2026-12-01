@@ -1,0 +1,1437 @@
+/* Central de Grade Esportiva — Frontend SPA (Zero-CDN, Dark NOC) */
+
+const STATE = {
+  token: localStorage.getItem("grade_token") || "",
+  user: null,
+  activeTab: "dashboard",
+  preset: "d1",
+  dateFrom: "",
+  dateTo: "",
+  prefixes: [],
+  prefixColors: {},
+  sources: [],
+  events: [],
+  settings: null,
+  learnerLastResult: null,
+  learnerEditSourceId: null,
+  logTimer: null,
+};
+
+// --- Utilitários ---
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtDateISO(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function fmtDateBR(iso) {
+  if (!iso || !iso.includes("-")) return iso || "";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+function showToast(msg, type = "info") {
+  const cont = document.getElementById("toastContainer");
+  if (!cont) return;
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  cont.appendChild(el);
+  setTimeout(() => el.remove(), 4600);
+}
+
+function openModal(id) {
+  const m = document.getElementById(id);
+  if (m) m.classList.remove("hidden");
+}
+
+function closeModal(id) {
+  const m = document.getElementById(id);
+  if (m) m.classList.add("hidden");
+}
+window.closeModal = closeModal;
+
+async function apiFetch(path, options = {}) {
+  const headers = Object.assign({}, options.headers || {});
+  if (STATE.token) {
+    headers["Authorization"] = `Bearer ${STATE.token}`;
+  }
+  if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  const resp = await fetch(path, Object.assign({}, options, { headers }));
+  if (resp.status === 401) {
+    handleForceLogout();
+    throw new Error("Sessão expirada. Faça login novamente.");
+  }
+  const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+  if (ctype.includes("application/json")) {
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.detail || data.error || `Erro HTTP ${resp.status}`);
+    }
+    return data;
+  }
+  if (!resp.ok) {
+    throw new Error(`Erro HTTP ${resp.status}`);
+  }
+  return resp;
+}
+
+// --- Autenticação ---
+function handleForceLogout() {
+  STATE.token = "";
+  STATE.user = null;
+  localStorage.removeItem("grade_token");
+  stopLogPolling();
+  document.getElementById("appShell").classList.add("hidden");
+  document.getElementById("loginOverlay").classList.remove("hidden");
+}
+
+async function checkSessionAndBoot() {
+  if (!STATE.token) {
+    document.getElementById("loginOverlay").classList.remove("hidden");
+    return;
+  }
+  try {
+    const res = await apiFetch("/api/auth/me");
+    STATE.user = res.user;
+    enterApp();
+  } catch (_) {
+    handleForceLogout();
+  }
+}
+
+async function onLoginSubmit(e) {
+  e.preventDefault();
+  const username = document.getElementById("loginUser").value.trim();
+  const password = document.getElementById("loginPass").value;
+  const errBox = document.getElementById("loginError");
+  const btn = document.getElementById("btnLoginSubmit");
+  errBox.classList.add("hidden");
+  btn.disabled = true;
+  btn.textContent = "Autenticando...";
+
+  try {
+    const resp = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Falha no login");
+    STATE.token = data.token;
+    STATE.user = data.user;
+    localStorage.setItem("grade_token", data.token);
+    document.getElementById("loginPass").value = "";
+    enterApp();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Entrar no Dashboard";
+  }
+}
+
+function enterApp() {
+  document.getElementById("loginOverlay").classList.add("hidden");
+  document.getElementById("appShell").classList.remove("hidden");
+  document.getElementById("navUserName").textContent = STATE.user.full_name || STATE.user.username;
+  document.getElementById("navUserRole").textContent = (STATE.user.role || "operador").toUpperCase();
+
+  // Controla visibilidade de abas/botões por RBAC
+  const isAdmin = STATE.user.role === "admin";
+  const isViewer = STATE.user.role === "visualizador";
+  document.getElementById("btnOpenCollectModal").classList.toggle("hidden", isViewer);
+  document.getElementById("btnOpenNewEvent").classList.toggle("hidden", isViewer);
+  document.getElementById("btnClearLogs").classList.toggle("hidden", !isAdmin);
+
+  applyDatePreset("d1", false);
+  loadPrefixes().then(() => {
+    refreshDashboard();
+    loadSources();
+  });
+}
+
+// --- Navegação de Abas ---
+function switchTab(tabName) {
+  STATE.activeTab = tabName;
+  document.querySelectorAll(".nav-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((sec) => {
+    sec.classList.toggle("hidden", sec.id !== `tab-${tabName}`);
+  });
+
+  if (tabName === "dashboard") {
+    stopLogPolling();
+    refreshDashboard();
+  } else if (tabName === "sources") {
+    stopLogPolling();
+    loadSources();
+    loadYoutubeChannels();
+  } else if (tabName === "logs") {
+    loadLogs();
+    loadJobsHistory();
+    startLogPolling();
+  } else if (tabName === "settings") {
+    stopLogPolling();
+    loadSettingsAll();
+  }
+}
+
+function switchSettingsSub(subName) {
+  document.querySelectorAll(".settings-nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.sub === subName);
+  });
+  document.querySelectorAll(".settings-sub").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.id !== `sub-${subName}`);
+  });
+}
+
+// --- Datas & Presets ---
+function applyDatePreset(preset, triggerRefresh = true) {
+  STATE.preset = preset;
+  document.querySelectorAll(".preset-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.preset === preset);
+  });
+
+  const now = new Date();
+  let dFrom = "";
+  let dTo = "";
+  if (preset === "d1") {
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    dFrom = fmtDateISO(y);
+    dTo = dFrom;
+  } else if (preset === "today") {
+    dFrom = fmtDateISO(now);
+    dTo = dFrom;
+  } else if (preset === "7d") {
+    const s = new Date(now);
+    s.setDate(now.getDate() - 6);
+    dFrom = fmtDateISO(s);
+    dTo = fmtDateISO(now);
+  } else if (preset === "30d") {
+    const s = new Date(now);
+    s.setDate(now.getDate() - 29);
+    dFrom = fmtDateISO(s);
+    dTo = fmtDateISO(now);
+  } else {
+    dFrom = "";
+    dTo = "";
+  }
+
+  STATE.dateFrom = dFrom;
+  STATE.dateTo = dTo;
+  document.getElementById("filterDateFrom").value = dFrom;
+  document.getElementById("filterDateTo").value = dTo;
+  if (triggerRefresh) refreshDashboard();
+}
+
+// --- Prefixos ---
+async function loadPrefixes() {
+  try {
+    const res = await apiFetch("/api/prefixes");
+    STATE.prefixes = res.prefixes || [];
+    STATE.prefixColors = {};
+    STATE.prefixes.forEach((p) => { STATE.prefixColors[p.code] = p.color; });
+
+    const populateSelect = (elId, defaultLabel) => {
+      const sel = document.getElementById(elId);
+      if (!sel) return;
+      const cur = sel.value;
+      sel.innerHTML = `<option value="${elId === 'filterPrefix' ? 'ALL' : ''}">${defaultLabel}</option>` +
+        STATE.prefixes.map((p) => `<option value="${esc(p.code)}">${esc(p.code)} — ${esc(p.modality)}</option>`).join("");
+      if (cur) sel.value = cur;
+    };
+    populateSelect("filterPrefix", "Todas Modalidades");
+    populateSelect("learnerPrefix", "Detectar automaticamente");
+    populateSelect("ytNewPrefix", "Prefixo auto");
+  } catch (_) {}
+}
+
+// --- ABA 1: DASHBOARD & GRADE ---
+async function refreshDashboard() {
+  try {
+    const qs = new URLSearchParams();
+    if (STATE.dateFrom) qs.set("date_from", STATE.dateFrom);
+    if (STATE.dateTo) qs.set("date_to", STATE.dateTo);
+
+    const [summary, evRes] = await Promise.all([
+      apiFetch(`/api/dashboard/summary?${qs.toString()}`),
+      loadEventsTable(),
+    ]);
+
+    renderDashboardSummary(summary);
+  } catch (err) {
+    showToast(`Erro ao carregar dashboard: ${err.message}`, "error");
+  }
+}
+
+function renderDashboardSummary(data) {
+  const k = data.kpis || {};
+  document.getElementById("kpiPeriodEvents").textContent = k.period_events ?? 0;
+  document.getElementById("kpiTotalDb").textContent = `Total histórico: ${k.total_db_events ?? 0}`;
+  document.getElementById("kpiBroadcasters").textContent = k.active_broadcasters ?? 0;
+  document.getElementById("kpiModalities").textContent = k.active_modalities ?? 0;
+  document.getElementById("kpiSourcesHealth").textContent = `${k.sources_healthy ?? 0}/${k.sources_active ?? 0}`;
+  document.getElementById("kpiSourcesSub").textContent = k.sources_relearn > 0
+    ? `⚠️ ${k.sources_relearn} fonte(s) p/ re-aprender`
+    : "Conectores oficiais saudáveis";
+  document.getElementById("kpiDuplicates").textContent = k.duplicates_blocked ?? 0;
+
+  const sch = data.scheduler || {};
+  const nextStr = sch.enabled ? (sch.next_run_human || `${sch.schedule_time} BRT`) : "Pausado";
+  document.getElementById("kpiNextRunSub").textContent = `Próx. rotina: ${nextStr}`;
+  document.getElementById("navScheduleBadge").textContent = sch.enabled ? `⏰ ${sch.schedule_time} BRT` : "⏸ Agendador OFF";
+
+  const hBadge = document.getElementById("navHeadlessBadge");
+  if (data.headless_mode) {
+    hBadge.className = "status-pill green";
+    hBadge.textContent = "🕵️ Headless ON";
+  } else {
+    hBadge.className = "status-pill amber";
+    hBadge.textContent = "👁️ Navegador Visível";
+  }
+
+  // Atualiza select de emissoras
+  const bcSel = document.getElementById("filterBroadcaster");
+  const prevBc = bcSel.value;
+  bcSel.innerHTML = `<option value="ALL">Todas Emissoras</option>` +
+    (data.filters?.broadcasters || []).map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
+  if (prevBc && Array.from(bcSel.options).some((o) => o.value === prevBc)) {
+    bcSel.value = prevBc;
+  }
+
+  renderCharts(data.charts || {});
+}
+
+function renderCharts(charts) {
+  // 1. Top Emissoras
+  const bcEl = document.getElementById("chartBroadcasters");
+  const topBc = charts.top_broadcasters || [];
+  if (!topBc.length) {
+    bcEl.innerHTML = `<div class="empty-state" style="padding:20px;">Sem dados no período</div>`;
+  } else {
+    const maxV = Math.max(...topBc.map((x) => x.count), 1);
+    bcEl.innerHTML = topBc.slice(0, 6).map((item) => {
+      const pct = Math.round((item.count / maxV) * 100);
+      return `<div class="hbar-row" onclick="quickFilterBroadcaster('${esc(item.label)}')">
+        <span class="hbar-label" title="${esc(item.label)}">${esc(item.label)}</span>
+        <div class="hbar-track"><div class="hbar-fill" style="width:${pct}%"></div></div>
+        <span class="hbar-val">${item.count}</span>
+      </div>`;
+    }).join("");
+  }
+
+  // 2. Modalidades (SVG Donut)
+  const modEl = document.getElementById("chartModalities");
+  const mods = charts.modalities || [];
+  if (!mods.length) {
+    modEl.innerHTML = `<div class="empty-state" style="padding:20px;">Sem dados no período</div>`;
+  } else {
+    const total = mods.reduce((acc, m) => acc + m.count, 0) || 1;
+    let offset = 0;
+    const r = 38;
+    const circ = 2 * Math.PI * r;
+    const slices = mods.map((m) => {
+      const dash = (m.count / total) * circ;
+      const seg = `<circle r="${r}" cx="50" cy="50" fill="transparent" stroke="${esc(m.color)}" stroke-width="14" stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 50 50)"/>`;
+      offset += dash;
+      return seg;
+    }).join("");
+
+    const legend = mods.slice(0, 6).map((m) => `
+      <div class="legend-item" onclick="quickFilterPrefix('${esc(m.code)}')">
+        <span style="display:flex; align-items:center; gap:6px;">
+          <span class="legend-dot" style="background:${esc(m.color)}"></span>
+          <strong>${esc(m.code)}</strong>
+        </span>
+        <span style="color:var(--text-muted);">${m.count}</span>
+      </div>`).join("");
+
+    modEl.innerHTML = `<div class="donut-wrap">
+      <svg width="104" height="104" viewBox="0 0 100 100" style="flex-shrink:0;">
+        <circle r="${r}" cx="50" cy="50" fill="transparent" stroke="rgba(255,255,255,0.06)" stroke-width="14"/>
+        ${slices}
+        <text x="50" y="54" text-anchor="middle" fill="#fff" font-size="14" font-weight="800">${total}</text>
+      </svg>
+      <div class="donut-legend">${legend}</div>
+    </div>`;
+  }
+
+  // 3. Pico por Horário
+  const hrEl = document.getElementById("chartHourly");
+  const hrs = charts.hourly_peaks || [];
+  const maxH = Math.max(...hrs.map((x) => x.count), 0);
+  if (!maxH) {
+    hrEl.innerHTML = `<div class="empty-state" style="padding:20px;">Sem horários registrados</div>`;
+  } else {
+    hrEl.innerHTML = `<div class="vbars-wrap">` + hrs.map((h, i) => {
+      const pct = Math.max(4, Math.round((h.count / maxH) * 100));
+      const lbl = i % 3 === 0 ? h.hour.replace("h", "") : "";
+      return `<div class="vbar-col" title="${h.hour}: ${h.count} evento(s)">
+        <div class="vbar-bar" style="height:${h.count ? pct : 3}%; opacity:${h.count ? 1 : 0.2}"></div>
+        <span class="vbar-lbl">${lbl}</span>
+      </div>`;
+    }).join("") + `</div>`;
+  }
+
+  // 4. Volume Diário 14 dias
+  const dayEl = document.getElementById("chartDaily");
+  const days = charts.daily_trend || [];
+  if (!days.length) {
+    dayEl.innerHTML = `<div class="empty-state" style="padding:20px;">Sem histórico ainda</div>`;
+  } else {
+    const maxD = Math.max(...days.map((x) => x.count), 1);
+    dayEl.innerHTML = `<div class="vbars-wrap">` + days.map((d) => {
+      const pct = Math.max(8, Math.round((d.count / maxD) * 100));
+      const shortD = (d.date || "").slice(0, 5);
+      return `<div class="vbar-col" title="${d.date}: ${d.count} evento(s)">
+        <div class="vbar-bar" style="height:${pct}%; background:linear-gradient(180deg,#10b981,#059669);"></div>
+        <span class="vbar-lbl">${shortD}</span>
+      </div>`;
+    }).join("") + `</div>`;
+  }
+}
+
+window.quickFilterBroadcaster = function (bc) {
+  const sel = document.getElementById("filterBroadcaster");
+  sel.value = sel.value === bc ? "ALL" : bc;
+  loadEventsTable();
+};
+
+window.quickFilterPrefix = function (pref) {
+  const sel = document.getElementById("filterPrefix");
+  sel.value = sel.value === pref ? "ALL" : pref;
+  loadEventsTable();
+};
+
+function buildEventFilterParams() {
+  const qs = new URLSearchParams();
+  if (STATE.dateFrom) qs.set("date_from", STATE.dateFrom);
+  if (STATE.dateTo) qs.set("date_to", STATE.dateTo);
+  const bc = document.getElementById("filterBroadcaster").value;
+  const pr = document.getElementById("filterPrefix").value;
+  const search = document.getElementById("filterSearch").value.trim();
+  if (bc && bc !== "ALL") qs.set("broadcaster", bc);
+  if (pr && pr !== "ALL") qs.set("prefix", pr);
+  if (search) qs.set("search", search);
+  return qs;
+}
+
+async function loadEventsTable() {
+  const qs = buildEventFilterParams();
+  const res = await apiFetch(`/api/events?${qs.toString()}`);
+  STATE.events = res.events || [];
+  document.getElementById("tableCountBadge").textContent = `${res.total} registro(s)`;
+  const tbody = document.getElementById("eventsTableBody");
+  const isViewer = STATE.user?.role === "visualizador";
+
+  if (!STATE.events.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Nenhum evento encontrado para o período/filtros selecionados. Clique em <strong>▶ Coletar Agora</strong> ou ajuste o período.</td></tr>`;
+    return res;
+  }
+
+  tbody.innerHTML = STATE.events.map((ev) => {
+    const pColor = STATE.prefixColors[ev.prefix_code] || "#3b82f6";
+    const awayDisplay = ev.away_team ? esc(ev.away_team) : `<span style="color:var(--text-muted);">—</span>`;
+    const compBody = ev.championship.startsWith(ev.prefix_code + " ")
+      ? ev.championship.slice(ev.prefix_code.length + 1)
+      : ev.championship;
+    const srcCell = ev.source_url
+      ? `<a href="${esc(ev.source_url)}" target="_blank" rel="noopener" style="color:#60a5fa; text-decoration:none;">${esc(ev.source_name || ev.source_slug || "Oficial")} ↗</a>`
+      : esc(ev.source_name || "Oficial");
+    const actions = isViewer ? "—" : `
+      <button class="btn btn-ghost btn-sm" onclick="openEditEvent(${ev.id})" title="Editar">✏️</button>
+      <button class="btn btn-danger btn-sm" onclick="deleteEvent(${ev.id})" title="Excluir">🗑</button>
+    `;
+
+    return `<tr>
+      <td><strong>${esc(ev.event_date)}</strong></td>
+      <td><span class="badge badge-bc">${esc(ev.broadcaster)}</span></td>
+      <td><code>${esc(ev.event_time)}</code></td>
+      <td><strong>${esc(ev.home_team)}</strong></td>
+      <td>${awayDisplay}</td>
+      <td><span class="badge-prefix" style="background:${esc(pColor)}">${esc(ev.prefix_code)}</span>${esc(compBody)}</td>
+      <td style="font-size:11.5px; color:var(--text-muted);">${srcCell}</td>
+      <td style="white-space:nowrap;">${actions}</td>
+    </tr>`;
+  }).join("");
+  return res;
+}
+
+// --- CRUD Evento ---
+function openNewEventModal() {
+  document.getElementById("modalEventTitle").textContent = "➕ Novo Evento Esportivo";
+  document.getElementById("evEditId").value = "";
+  const d = STATE.dateFrom ? fmtDateBR(STATE.dateFrom) : fmtDateBR(fmtDateISO(new Date(Date.now() - 86400000)));
+  document.getElementById("evDate").value = d;
+  document.getElementById("evTime").value = "19:00";
+  document.getElementById("evBroadcaster").value = "";
+  document.getElementById("evChampionship").value = "";
+  document.getElementById("evHome").value = "";
+  document.getElementById("evAway").value = "";
+  document.getElementById("evSourceUrl").value = "";
+  openModal("modalEvent");
+}
+
+window.openEditEvent = function (id) {
+  const ev = STATE.events.find((x) => x.id === id);
+  if (!ev) return;
+  document.getElementById("modalEventTitle").textContent = `✏️ Editar Evento #${id}`;
+  document.getElementById("evEditId").value = String(id);
+  document.getElementById("evDate").value = ev.event_date;
+  document.getElementById("evTime").value = ev.event_time;
+  document.getElementById("evBroadcaster").value = ev.broadcaster;
+  document.getElementById("evChampionship").value = ev.championship;
+  document.getElementById("evHome").value = ev.home_team;
+  document.getElementById("evAway").value = ev.away_team || "";
+  document.getElementById("evSourceUrl").value = ev.source_url || "";
+  openModal("modalEvent");
+};
+
+async function saveEventForm() {
+  const editId = document.getElementById("evEditId").value;
+  const payload = {
+    event_date: document.getElementById("evDate").value.trim(),
+    event_time: document.getElementById("evTime").value.trim(),
+    broadcaster: document.getElementById("evBroadcaster").value.trim(),
+    championship: document.getElementById("evChampionship").value.trim(),
+    home_team: document.getElementById("evHome").value.trim(),
+    away_team: document.getElementById("evAway").value.trim(),
+    source_url: document.getElementById("evSourceUrl").value.trim(),
+    is_reviewed: true,
+  };
+  try {
+    if (editId) {
+      await apiFetch(`/api/events/${editId}`, { method: "PUT", body: JSON.stringify(payload) });
+      showToast("Evento atualizado com sucesso!", "success");
+    } else {
+      await apiFetch("/api/events", { method: "POST", body: JSON.stringify(payload) });
+      showToast("Evento inserido na grade!", "success");
+    }
+    closeModal("modalEvent");
+    refreshDashboard();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+window.deleteEvent = async function (id) {
+  if (!confirm(`Deseja realmente excluir o evento #${id}?`)) return;
+  try {
+    await apiFetch(`/api/events/${id}`, { method: "DELETE" });
+    showToast("Evento excluído.", "info");
+    refreshDashboard();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+// --- Modal Coletar Agora ---
+function openCollectModal() {
+  const y = new Date(Date.now() - 86400000);
+  document.getElementById("collectTargetDate").value = STATE.dateFrom || fmtDateISO(y);
+  document.getElementById("collectProgressArea").classList.add("hidden");
+  document.getElementById("btnStartCollect").disabled = false;
+
+  const list = document.getElementById("collectSourcesChecklist");
+  list.innerHTML = STATE.sources.map((s) => `
+    <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; cursor:pointer;">
+      <input type="checkbox" class="collect-src-chk" value="${esc(s.slug)}" ${s.is_active ? "checked" : ""}>
+      <span>${esc(s.name)}</span>
+      <span class="badge ${s.is_builtin ? 'badge-info' : 'badge-ok'}" style="margin-left:auto;">${s.is_builtin ? 'Oficial Nativo' : 'Aprendido'}</span>
+    </label>
+  `).join("");
+  openModal("modalCollect");
+}
+
+async function startCollectionJob() {
+  const targetDate = document.getElementById("collectTargetDate").value;
+  const slugs = Array.from(document.querySelectorAll(".collect-src-chk:checked")).map((c) => c.value);
+  if (!slugs.length) {
+    showToast("Selecione pelo menos uma fonte oficial.", "warning");
+    return;
+  }
+
+  const btn = document.getElementById("btnStartCollect");
+  btn.disabled = true;
+  document.getElementById("collectProgressArea").classList.remove("hidden");
+  document.getElementById("collectProgressFill").style.width = "10%";
+  document.getElementById("collectProgressLabel").textContent = "Disparando coletores oficiais...";
+  document.getElementById("collectProgressPct").textContent = "10%";
+  document.getElementById("collectProgressDetails").textContent = "";
+
+  try {
+    const res = await apiFetch("/api/collect/run", {
+      method: "POST",
+      body: JSON.stringify({ target_date: targetDate, source_slugs: slugs }),
+    });
+    pollCollectionJob(res.job_id);
+  } catch (err) {
+    showToast(err.message, "error");
+    btn.disabled = false;
+  }
+}
+
+async function pollCollectionJob(jobId) {
+  try {
+    const res = await apiFetch(`/api/collect/status/${jobId}`);
+    const job = res.job;
+    const total = Math.max(1, job.total_sources || 1);
+    const done = job.completed_sources || 0;
+    const pct = job.status === "running" ? Math.max(12, Math.round((done / total) * 100)) : 100;
+
+    document.getElementById("collectProgressFill").style.width = `${pct}%`;
+    document.getElementById("collectProgressPct").textContent = `${pct}%`;
+    document.getElementById("collectProgressLabel").textContent = job.status === "running"
+      ? `Coletando: ${job.current_source || "..."} (${done}/${total})`
+      : `Concluído! +${job.events_inserted} novos • ${job.duplicates_skipped} duplicatas bloqueadas`;
+
+    if (job.per_source && job.per_source.length) {
+      document.getElementById("collectProgressDetails").innerHTML = job.per_source.map((ps) =>
+        `<div>• <strong>${esc(ps.name)}</strong>: ${ps.found} encontrado(s), +${ps.inserted} novo(s) (${ps.latency_ms}ms) ${ps.warnings?.length ? "⚠️ " + esc(ps.warnings[0]) : "✅"}</div>`
+      ).join("");
+    }
+
+    if (job.status === "running") {
+      setTimeout(() => pollCollectionJob(jobId), 900);
+    } else {
+      document.getElementById("btnStartCollect").disabled = false;
+      showToast(`Coleta #${jobId} finalizada: +${job.events_inserted} eventos inseridos!`, "success");
+      refreshDashboard();
+      loadSources();
+    }
+  } catch (err) {
+    showToast(`Erro monitorando coleta: ${err.message}`, "error");
+    document.getElementById("btnStartCollect").disabled = false;
+  }
+}
+
+// --- Modal Exportar Excel ---
+async function openExportModal() {
+  if (!STATE.settings) {
+    try {
+      const s = await apiFetch("/api/settings");
+      STATE.settings = s.settings;
+    } catch (_) {}
+  }
+  document.getElementById("exportMasterPathInput").value = STATE.settings?.excel_master_path || "";
+  openModal("modalExport");
+}
+
+function downloadCanonicalExcel() {
+  const qs = buildEventFilterParams();
+  qs.set("token", STATE.token);
+  window.location.href = `/api/export/excel?${qs.toString()}`;
+  showToast("Download da planilha canônica iniciado!", "success");
+}
+
+async function appendUploadExcel() {
+  const fileInput = document.getElementById("exportUploadFile");
+  if (!fileInput.files || !fileInput.files.length) {
+    showToast("Selecione um arquivo .xlsx primeiro.", "warning");
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", fileInput.files[0]);
+  const qs = buildEventFilterParams();
+  for (const [k, v] of qs.entries()) fd.append(k, v);
+
+  try {
+    const resp = await apiFetch("/api/export/append-upload", { method: "POST", body: fd });
+    const appended = resp.headers.get("X-Grade-Appended") || "0";
+    const dups = resp.headers.get("X-Grade-Duplicates") || "0";
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileInput.files[0].name.replace(/\.xlsx$/i, "_atualizada.xlsx");
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Planilha atualizada! +${appended} novos anexados, ${dups} duplicatas bloqueadas.`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function appendMasterExcel() {
+  const filePath = document.getElementById("exportMasterPathInput").value.trim();
+  const payload = { file_path: filePath };
+  for (const [k, v] of buildEventFilterParams().entries()) payload[k] = v;
+  try {
+    const res = await apiFetch("/api/export/append-master", { method: "POST", body: JSON.stringify(payload) });
+    showToast(`Planilha mestre gravada! +${res.appended} novos, ${res.duplicates_skipped} duplicatas bloqueadas.`, "success");
+    closeModal("modalExport");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+// --- ABA 2: FONTES & SITE LEARNER ---
+async function loadSources() {
+  try {
+    const res = await apiFetch("/api/sources");
+    STATE.sources = res.sources || [];
+    const grid = document.getElementById("sourcesGrid");
+    const isViewer = STATE.user?.role === "visualizador";
+
+    grid.innerHTML = STATE.sources.map((s) => {
+      let badgeCls = "badge-info", badgeTxt = "Aguardando";
+      if (s.needs_relearn) { badgeCls = "badge-warn"; badgeTxt = "⚠️ Re-aprender"; }
+      else if (s.last_status === "ok") { badgeCls = "badge-ok"; badgeTxt = "● OK"; }
+      else if (s.last_status === "warning") { badgeCls = "badge-warn"; badgeTxt = "▲ Atenção"; }
+      else if (s.last_status === "error") { badgeCls = "badge-err"; badgeTxt = "✕ Erro"; }
+
+      return `<div class="source-card ${s.is_active ? "" : "inactive"} ${s.needs_relearn ? "relearn" : ""}">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+          <div>
+            <strong style="color:#fff; font-size:13.5px;">${esc(s.name)}</strong>
+            <div style="font-size:11px; color:var(--text-muted); word-break:break-all;">${esc(s.url)}</div>
+          </div>
+          <span class="badge ${badgeCls}">${badgeTxt}</span>
+        </div>
+        <p style="font-size:12px; color:var(--text-secondary);">${esc(s.description || s.user_instruction || "Fonte oficial configurada.")}</p>
+        <div class="source-meta">
+          <span>Tipo: <strong>${esc(s.source_type)}</strong></span>
+          <span>Últ. coleta: <strong>${esc(s.last_run_at || "Nunca")}</strong></span>
+          <span>Itens: <strong>${s.last_events_count ?? 0}</strong></span>
+          <span>Latência: <strong>${s.last_latency_ms ?? 0}ms</strong></span>
+        </div>
+        ${s.last_error ? `<div style="font-size:11px; color:#fca5a5; background:rgba(239,68,68,0.1); padding:5px 8px; border-radius:6px;">${esc(s.last_error)}</div>` : ""}
+        ${isViewer ? "" : `<div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; padding-top:6px;">
+          <button class="btn btn-cyan btn-sm" onclick="testSingleSource(${s.id})">▶ Testar</button>
+          <button class="btn btn-ghost btn-sm" onclick="toggleSourceActive(${s.id}, ${s.is_active ? "false" : "true"})">${s.is_active ? "⏸ Pausar" : "▶ Ativar"}</button>
+          ${!s.is_builtin ? `<button class="btn btn-ghost btn-sm" onclick="loadSourceIntoLearner(${s.id})">🔄 Re-aprender</button>` : ""}
+          ${!s.is_builtin ? `<button class="btn btn-danger btn-sm" onclick="deleteLearnedSource(${s.id})">🗑</button>` : ""}
+        </div>`}
+      </div>`;
+    }).join("");
+  } catch (err) {
+    showToast(`Erro ao carregar fontes: ${err.message}`, "error");
+  }
+}
+
+window.toggleSourceActive = async function (id, active) {
+  try {
+    await apiFetch(`/api/sources/${id}`, { method: "PUT", body: JSON.stringify({ is_active: active }) });
+    showToast(active ? "Fonte ativada!" : "Fonte pausada.", "info");
+    loadSources();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+window.testSingleSource = async function (id) {
+  showToast("Testando conector oficial...", "info");
+  try {
+    const res = await apiFetch(`/api/sources/${id}/test`, { method: "POST", body: JSON.stringify({}) });
+    const j = res.job || {};
+    showToast(`Teste finalizado: ${j.events_found ?? 0} encontrados, +${j.events_inserted ?? 0} novos inseridos!`, "success");
+    loadSources();
+    refreshDashboard();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+window.deleteLearnedSource = async function (id) {
+  if (!confirm("Remover esta fonte aprendida do coletor?")) return;
+  try {
+    await apiFetch(`/api/sources/${id}`, { method: "DELETE" });
+    showToast("Fonte removida.", "info");
+    loadSources();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+window.loadSourceIntoLearner = function (id) {
+  const src = STATE.sources.find((x) => x.id === id);
+  if (!src) return;
+  STATE.learnerEditSourceId = src.id;
+  document.getElementById("learnerUrl").value = src.url;
+  document.getElementById("learnerName").value = src.name;
+  document.getElementById("learnerBroadcaster").value = src.default_broadcaster || "";
+  document.getElementById("learnerPrefix").value = src.default_prefix || "";
+  document.getElementById("learnerInstruction").value = src.user_instruction || src.description || "";
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  showToast(`Fonte '${src.name}' carregada no Site Learner para re-aprendizado.`, "info");
+};
+
+async function runSiteLearner(isRefine = false) {
+  const url = document.getElementById("learnerUrl").value.trim();
+  if (!url) {
+    showToast("Informe a URL do site oficial para o motor analisar.", "warning");
+    return;
+  }
+
+  const btn = document.getElementById("btnAnalyzeSite");
+  const loadMsg = document.getElementById("learnerLoadingMsg");
+  btn.disabled = true;
+  loadMsg.classList.remove("hidden");
+
+  let prevRecipe = null;
+  if (isRefine) {
+    try {
+      const txt = document.getElementById("learnerRecipeJson").value.trim();
+      if (txt) prevRecipe = JSON.parse(txt);
+    } catch (_) {
+      prevRecipe = STATE.learnerLastResult?.recipe || null;
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/site-learner/analyze", {
+      method: "POST",
+      body: JSON.stringify({
+        url,
+        user_instruction: document.getElementById("learnerInstruction").value.trim(),
+        default_broadcaster: document.getElementById("learnerBroadcaster").value.trim(),
+        default_prefix: document.getElementById("learnerPrefix").value.trim(),
+        force_visible: document.getElementById("learnerForceVisible").checked,
+        feedback: isRefine ? document.getElementById("learnerFeedback").value.trim() : "",
+        previous_recipe: prevRecipe,
+      }),
+    });
+
+    STATE.learnerLastResult = res;
+    renderLearnerResult(res);
+
+    if (!document.getElementById("learnerName").value.trim() && res.page_title) {
+      document.getElementById("learnerName").value = res.page_title.slice(0, 60);
+    }
+
+    if (res.success) {
+      showToast(`Site aprendido com ${res.confidence}% de confiança (${res.total_extracted} eventos na prévia)!`, "success");
+    } else {
+      showToast(res.error || "Não foi possível extrair eventos automaticamente.", "warning");
+    }
+  } catch (err) {
+    showToast(`Erro no Site Learner: ${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    loadMsg.classList.add("hidden");
+  }
+}
+
+function renderLearnerResult(res) {
+  document.getElementById("learnerResultBox").classList.remove("hidden");
+  document.getElementById("learnerStrategyBadge").textContent = res.strategy_label || res.recipe?.strategy || "Receita";
+  const conf = res.confidence ?? 0;
+  const cBadge = document.getElementById("learnerConfidenceBadge");
+  cBadge.textContent = `Confiança: ${conf}%${res.used_ai ? " (IA Gemini)" : " (Motor Local)"}`;
+  cBadge.className = `badge ${conf >= 75 ? "badge-ok" : conf >= 45 ? "badge-warn" : "badge-err"}`;
+  document.getElementById("learnerCountBadge").textContent = `${res.total_extracted ?? (res.preview_events || []).length} evento(s) extraído(s)`;
+  document.getElementById("learnerSummaryText").textContent = res.analysis_summary || "";
+  document.getElementById("learnerRecipeJson").value = JSON.stringify(res.recipe || {}, null, 2);
+
+  // APIs XHR descobertas
+  const apis = res.discovered_apis || [];
+  const apiBox = document.getElementById("learnerApisBox");
+  if (apis.length) {
+    apiBox.classList.remove("hidden");
+    document.getElementById("learnerApisList").innerHTML = apis.slice(0, 8).map((a) =>
+      `<span class="badge badge-info" title="${esc(a.url)}" style="cursor:pointer;" onclick="document.getElementById('learnerUrl').value='${esc(a.url)}'">${esc(a.url.slice(0, 68))}${a.url.length > 68 ? "…" : ""}</span>`
+    ).join("");
+  } else {
+    apiBox.classList.add("hidden");
+  }
+
+  // Tabela de prévia
+  const evs = res.preview_events || [];
+  const tbody = document.getElementById("learnerPreviewBody");
+  if (!evs.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">Nenhum evento na prévia. Tente informar um ajuste abaixo ou editar a receita JSON.</td></tr>`;
+  } else {
+    tbody.innerHTML = evs.slice(0, 20).map((e) => `<tr>
+      <td>${esc(e.event_date || e.DATA)}</td>
+      <td><span class="badge badge-bc">${esc(e.broadcaster || e.EMISSORA)}</span></td>
+      <td><code>${esc(e.event_time || e.HORA)}</code></td>
+      <td><strong>${esc(e.home_team || e["TIME CASA"])}</strong></td>
+      <td>${esc(e.away_team || e["TIME VISITANTE"] || "—")}</td>
+      <td>${esc(e.championship || e.CAMPEONATO)}</td>
+    </tr>`).join("");
+  }
+}
+
+async function saveLearnedSite() {
+  const name = document.getElementById("learnerName").value.trim();
+  const url = document.getElementById("learnerUrl").value.trim();
+  if (!name || !url) {
+    showToast("Preencha o Nome da Fonte e a URL.", "warning");
+    return;
+  }
+
+  let recipe;
+  try {
+    recipe = JSON.parse(document.getElementById("learnerRecipeJson").value);
+  } catch (err) {
+    showToast("JSON da receita inválido. Revise antes de salvar.", "error");
+    return;
+  }
+
+  const importNow = document.getElementById("learnerImportNow").checked;
+  try {
+    const res = await apiFetch("/api/site-learner/save", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        url,
+        default_broadcaster: document.getElementById("learnerBroadcaster").value.trim(),
+        default_prefix: document.getElementById("learnerPrefix").value.trim(),
+        user_instruction: document.getElementById("learnerInstruction").value.trim(),
+        recipe,
+        import_preview_events: importNow ? (STATE.learnerLastResult?.preview_events || []) : null,
+        source_id: STATE.learnerEditSourceId,
+      }),
+    });
+    showToast(`Fonte '${name}' salva e ativada! ${res.imported_now ? `(+${res.imported_now} eventos importados agora)` : ""}`, "success");
+    resetLearnerForm();
+    loadSources();
+    refreshDashboard();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function resetLearnerForm() {
+  STATE.learnerLastResult = null;
+  STATE.learnerEditSourceId = null;
+  document.getElementById("learnerUrl").value = "";
+  document.getElementById("learnerName").value = "";
+  document.getElementById("learnerBroadcaster").value = "";
+  document.getElementById("learnerPrefix").value = "";
+  document.getElementById("learnerInstruction").value = "";
+  document.getElementById("learnerFeedback").value = "";
+  document.getElementById("learnerForceVisible").checked = false;
+  document.getElementById("learnerResultBox").classList.add("hidden");
+  document.getElementById("learnerRecipeEditorWrap").classList.add("hidden");
+}
+
+// --- Canais YouTube ---
+async function loadYoutubeChannels() {
+  try {
+    const res = await apiFetch("/api/youtube/channels");
+    const tbody = document.getElementById("ytChannelsBody");
+    tbody.innerHTML = (res.channels || []).map((c) => `<tr>
+      <td><strong>${esc(c.name)}</strong></td>
+      <td><code>${esc(c.channel_id)}</code></td>
+      <td><span class="badge badge-bc">${esc(c.broadcaster)}</span></td>
+      <td>${esc(c.default_prefix || "Auto")}</td>
+      <td><button class="btn btn-danger btn-sm" onclick="deleteYtChannel(${c.id})">🗑</button></td>
+    </tr>`).join("");
+  } catch (_) {}
+}
+
+async function addYtChannel() {
+  const payload = {
+    channel_id: document.getElementById("ytNewChannelId").value.trim(),
+    name: document.getElementById("ytNewName").value.trim(),
+    broadcaster: document.getElementById("ytNewBroadcaster").value.trim(),
+    default_prefix: document.getElementById("ytNewPrefix").value.trim(),
+    is_active: true,
+  };
+  if (!payload.channel_id || !payload.name) {
+    showToast("Informe Channel ID e Nome do canal.", "warning");
+    return;
+  }
+  try {
+    await apiFetch("/api/youtube/channels", { method: "POST", body: JSON.stringify(payload) });
+    document.getElementById("ytNewChannelId").value = "";
+    document.getElementById("ytNewName").value = "";
+    document.getElementById("ytNewBroadcaster").value = "";
+    showToast("Canal oficial YouTube adicionado!", "success");
+    loadYoutubeChannels();
+  } catch (err) { showToast(err.message, "error"); }
+}
+
+window.deleteYtChannel = async function (id) {
+  if (!confirm("Remover canal YouTube?")) return;
+  try {
+    await apiFetch(`/api/youtube/channels/${id}`, { method: "DELETE" });
+    loadYoutubeChannels();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+// --- ABA 3: CENTRAL DE LOGS ---
+function startLogPolling() {
+  stopLogPolling();
+  STATE.logTimer = setInterval(() => {
+    if (STATE.activeTab === "logs" && document.getElementById("logAutoRefresh").checked) {
+      loadLogs();
+    }
+  }, 4000);
+}
+
+function stopLogPolling() {
+  if (STATE.logTimer) {
+    clearInterval(STATE.logTimer);
+    STATE.logTimer = null;
+  }
+}
+
+async function loadLogs() {
+  const qs = new URLSearchParams({ limit: "250" });
+  const sev = document.getElementById("logSeverity").value;
+  const mod = document.getElementById("logModule").value;
+  const search = document.getElementById("logSearch").value.trim();
+  if (sev && sev !== "ALL") qs.set("severity", sev);
+  if (mod && mod !== "ALL") qs.set("module", mod);
+  if (search) qs.set("search", search);
+
+  try {
+    const res = await apiFetch(`/api/logs?${qs.toString()}`);
+    const modSel = document.getElementById("logModule");
+    const curMod = modSel.value;
+    modSel.innerHTML = `<option value="ALL">Todos Módulos</option>` +
+      (res.modules || []).map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    if (curMod && Array.from(modSel.options).some((o) => o.value === curMod)) modSel.value = curMod;
+
+    document.getElementById("logStatsBadge").textContent = `${res.counts.total} linhas (${res.counts.error} erros • ${res.file_size_kb} KB)`;
+
+    const con = document.getElementById("logConsole");
+    if (!res.logs.length) {
+      con.innerHTML = `<div class="empty-state">Nenhum registro de log com os filtros aplicados.</div>`;
+      return;
+    }
+    con.innerHTML = res.logs.map((l) => {
+      const bCls = l.severity === "ERROR" ? "badge-err" : l.severity === "WARNING" ? "badge-warn" : "badge-info";
+      return `<div class="log-line ${esc(l.severity)}">
+        <span class="log-ts">${esc(l.timestamp)}</span>
+        <span><span class="badge ${bCls}">${esc(l.severity)}</span></span>
+        <span class="log-mod" title="${esc(l.module)}">${esc(l.module)}</span>
+        <span class="log-msg">${esc(l.message)}</span>
+      </div>`;
+    }).join("");
+  } catch (err) {
+    showToast(`Erro ao ler logs: ${err.message}`, "error");
+  }
+}
+
+async function loadJobsHistory() {
+  try {
+    const res = await apiFetch("/api/collect/jobs?limit=30");
+    const tbody = document.getElementById("jobsHistoryBody");
+    const jobs = res.jobs || [];
+    if (!jobs.length) {
+      tbody.innerHTML = `<tr><td colspan="10" class="empty-state">Nenhuma execução registrada ainda.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = jobs.map((j) => {
+      const stCls = j.status === "completed" ? "badge-ok" : j.status === "running" ? "badge-info" : "badge-warn";
+      return `<tr>
+        <td><strong>#${j.id}</strong></td>
+        <td>${esc(j.trigger_type)}</td>
+        <td>${esc(j.triggered_by)}</td>
+        <td>${esc(fmtDateBR(j.target_date))}</td>
+        <td>${esc(j.started_at)}</td>
+        <td>${((j.duration_ms || 0) / 1000).toFixed(1)}s</td>
+        <td>${j.events_found ?? 0}</td>
+        <td><strong style="color:#34d399;">+${j.events_inserted ?? 0}</strong></td>
+        <td>${j.duplicates_skipped ?? 0}</td>
+        <td><span class="badge ${stCls}">${esc(j.status)}</span></td>
+      </tr>`;
+    }).join("");
+  } catch (_) {}
+}
+
+// --- ABA 4: CONFIGURAÇÕES ---
+async function loadSettingsAll() {
+  try {
+    const res = await apiFetch("/api/settings");
+    const s = res.settings || {};
+    STATE.settings = s;
+
+    document.getElementById("cfgHeadless").checked = !!s.headless_mode;
+    document.getElementById("cfgBlockAssets").checked = !!s.block_heavy_assets;
+    document.getElementById("cfgScheduleEnabled").checked = !!s.schedule_enabled;
+    document.getElementById("cfgScheduleTime").value = s.schedule_time || "09:00";
+    document.getElementById("cfgWindowDays").value = s.default_window_days ?? 1;
+    document.getElementById("cfgTimeout").value = s.request_timeout_sec ?? 30;
+    document.getElementById("cfgRetries").value = s.max_retries ?? 2;
+    document.getElementById("cfgUserAgent").value = s.user_agent || "";
+
+    document.getElementById("cfgExcelPath").value = s.excel_master_path || "";
+    document.getElementById("cfgExcelAutoAppend").checked = !!s.excel_auto_append;
+    document.getElementById("cfgExcelAutoBackup").checked = !!s.excel_auto_backup;
+
+    document.getElementById("cfgYoutubeKey").value = res.secrets?.youtube_api_key_masked || "";
+    document.getElementById("ytKeyStatus").textContent = res.secrets?.youtube_configured
+      ? "✅ Chave YouTube configurada e protegida."
+      : "⚠️ Nenhuma chave YouTube configurada ainda.";
+
+    document.getElementById("cfgGeminiEnabled").checked = !!s.gemini_enabled;
+    document.getElementById("cfgGeminiModel").value = s.gemini_model || "gemini-2.5-flash";
+    const g = res.secrets?.gemini || {};
+    document.getElementById("cfgGeminiKey").value = g.api_key_masked || "";
+    document.getElementById("geminiUsageBox").textContent =
+      `Consumo mensal IA: ${g.monthly_calls || 0} chamadas • ${g.monthly_tokens || 0} tokens • US$ ${(g.monthly_cost_usd || 0).toFixed(4)} (R$ ${(g.monthly_cost_brl || 0).toFixed(2)})`;
+
+    document.getElementById("learnerAiModePill").textContent = g.configured && s.gemini_enabled
+      ? "Modo Híbrido: Local + Gemini AI Ativo"
+      : "Modo Local Gratuito (XHR + DOM)";
+
+    loadDictionaryTables();
+    if (STATE.user?.role === "admin") {
+      loadLdapAndUsers();
+    }
+  } catch (err) {
+    showToast(`Erro ao carregar configurações: ${err.message}`, "error");
+  }
+}
+
+async function saveSettingsBlock(payload, msg) {
+  try {
+    const res = await apiFetch("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    STATE.settings = res.settings;
+    showToast(msg, "success");
+    // Atualiza badges do topo imediatamente
+    const hBadge = document.getElementById("navHeadlessBadge");
+    hBadge.className = res.settings.headless_mode ? "status-pill green" : "status-pill amber";
+    hBadge.textContent = res.settings.headless_mode ? "🕵️ Headless ON" : "👁️ Navegador Visível";
+    document.getElementById("navScheduleBadge").textContent = res.settings.schedule_enabled
+      ? `⏰ ${res.settings.schedule_time} BRT`
+      : "⏸ Agendador OFF";
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function loadDictionaryTables() {
+  try {
+    const [pRes, aRes] = await Promise.all([apiFetch("/api/prefixes"), apiFetch("/api/aliases")]);
+    document.getElementById("prefixesBody").innerHTML = (pRes.prefixes || []).map((p) => `<tr>
+      <td><span class="badge-prefix" style="background:${esc(p.color)}">${esc(p.code)}</span></td>
+      <td>${esc(p.modality)}</td>
+      <td>${p.is_individual ? "Sim" : "Não"}</td>
+      <td style="font-size:11.5px; color:var(--text-muted); max-width:340px;">${esc(p.keywords)}</td>
+      <td><button class="btn btn-danger btn-sm" onclick="deletePrefix('${esc(p.code)}')">🗑</button></td>
+    </tr>`).join("");
+
+    document.getElementById("aliasesBody").innerHTML = (aRes.aliases || []).map((a) => `<tr>
+      <td><code>${esc(a.alias)}</code></td>
+      <td><span class="badge badge-bc">${esc(a.canonical)}</span></td>
+      <td><button class="btn btn-danger btn-sm" onclick="deleteAlias('${esc(a.alias)}')">🗑</button></td>
+    </tr>`).join("");
+  } catch (_) {}
+}
+
+window.deletePrefix = async function (code) {
+  try {
+    await apiFetch(`/api/prefixes/${encodeURIComponent(code)}`, { method: "DELETE" });
+    loadPrefixes();
+    loadDictionaryTables();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+window.deleteAlias = async function (alias) {
+  try {
+    await apiFetch(`/api/aliases/${encodeURIComponent(alias)}`, { method: "DELETE" });
+    loadDictionaryTables();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+async function loadLdapAndUsers() {
+  try {
+    const [lRes, uRes] = await Promise.all([apiFetch("/api/ldap/config"), apiFetch("/api/users")]);
+    const c = lRes.config || {};
+    document.getElementById("ldapActive").checked = !!c.is_active;
+    document.getElementById("ldapName").value = c.name || "";
+    document.getElementById("ldapServer").value = c.server || "";
+    document.getElementById("ldapPort").value = c.port || 389;
+    document.getElementById("ldapTimeout").value = c.timeout_sec || 5;
+    document.getElementById("ldapBindUser").value = c.bind_user || "";
+    document.getElementById("ldapBindPass").value = c.bind_password || "";
+    document.getElementById("ldapBaseDn").value = c.base_dn || "";
+    document.getElementById("ldapDefaultRole").value = c.default_role || "operador";
+
+    document.getElementById("usersBody").innerHTML = (uRes.users || []).map((u) => `<tr>
+      <td><strong>${esc(u.username)}</strong></td>
+      <td>${esc(u.full_name)}</td>
+      <td><span class="badge ${u.auth_type === "ldap" ? "badge-info" : "badge-bc"}">${u.auth_type.toUpperCase()}</span></td>
+      <td>
+        <select onchange="changeUserRole(${u.id}, this.value)" style="padding:3px 6px; font-size:11.5px;">
+          <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
+          <option value="operador" ${u.role === "operador" ? "selected" : ""}>operador</option>
+          <option value="visualizador" ${u.role === "visualizador" ? "selected" : ""}>visualizador</option>
+        </select>
+      </td>
+      <td><span class="badge ${u.is_active ? "badge-ok" : "badge-err"}">${u.is_active ? "Ativo" : "Inativo"}</span></td>
+      <td style="font-size:11.5px; color:var(--text-muted);">${esc(u.last_login || "—")}</td>
+      <td><button class="btn btn-ghost btn-sm" onclick="toggleUserActive(${u.id}, ${u.is_active ? "false" : "true"})">${u.is_active ? "Desativar" : "Ativar"}</button></td>
+    </tr>`).join("");
+  } catch (_) {}
+}
+
+window.changeUserRole = async function (id, role) {
+  try {
+    await apiFetch(`/api/users/${id}`, { method: "PUT", body: JSON.stringify({ role }) });
+    showToast("Perfil de acesso atualizado!", "success");
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+window.toggleUserActive = async function (id, active) {
+  try {
+    await apiFetch(`/api/users/${id}`, { method: "PUT", body: JSON.stringify({ is_active: active }) });
+    loadLdapAndUsers();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+// --- Bind de Eventos ---
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("loginForm").addEventListener("submit", onLoginSubmit);
+  document.getElementById("btnLogout").addEventListener("click", async () => {
+    try { await apiFetch("/api/auth/logout", { method: "POST" }); } catch (_) {}
+    handleForceLogout();
+  });
+
+  document.querySelectorAll(".nav-tab").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  });
+  document.querySelectorAll(".settings-nav-btn").forEach((b) => {
+    b.addEventListener("click", () => switchSettingsSub(b.dataset.sub));
+  });
+  document.querySelectorAll(".preset-btn").forEach((b) => {
+    b.addEventListener("click", () => applyDatePreset(b.dataset.preset));
+  });
+
+  document.getElementById("btnApplyDates").addEventListener("click", () => {
+    STATE.dateFrom = document.getElementById("filterDateFrom").value;
+    STATE.dateTo = document.getElementById("filterDateTo").value;
+    document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
+    refreshDashboard();
+  });
+
+  document.getElementById("filterBroadcaster").addEventListener("change", loadEventsTable);
+  document.getElementById("filterPrefix").addEventListener("change", loadEventsTable);
+  document.getElementById("filterSearch").addEventListener("input", () => {
+    clearTimeout(window._srchT);
+    window._srchT = setTimeout(loadEventsTable, 250);
+  });
+  document.getElementById("btnClearFilters").addEventListener("click", () => {
+    document.getElementById("filterBroadcaster").value = "ALL";
+    document.getElementById("filterPrefix").value = "ALL";
+    document.getElementById("filterSearch").value = "";
+    loadEventsTable();
+  });
+
+  document.getElementById("btnOpenCollectModal").addEventListener("click", openCollectModal);
+  document.getElementById("btnStartCollect").addEventListener("click", startCollectionJob);
+  document.getElementById("btnOpenNewEvent").addEventListener("click", openNewEventModal);
+  document.getElementById("btnSaveEvent").addEventListener("click", saveEventForm);
+  document.getElementById("btnOpenExportModal").addEventListener("click", openExportModal);
+  document.getElementById("btnDownloadNewExcel").addEventListener("click", downloadCanonicalExcel);
+  document.getElementById("btnAppendUploadExcel").addEventListener("click", appendUploadExcel);
+  document.getElementById("btnAppendMasterExcel").addEventListener("click", appendMasterExcel);
+
+  // Site Learner
+  document.getElementById("btnAnalyzeSite").addEventListener("click", () => runSiteLearner(false));
+  document.getElementById("btnRefineSite").addEventListener("click", () => runSiteLearner(true));
+  document.getElementById("btnSaveLearnedSite").addEventListener("click", saveLearnedSite);
+  document.getElementById("btnResetLearner").addEventListener("click", resetLearnerForm);
+  document.getElementById("btnToggleRecipeEditor").addEventListener("click", () => {
+    document.getElementById("learnerRecipeEditorWrap").classList.toggle("hidden");
+  });
+  document.getElementById("btnRefreshSources").addEventListener("click", loadSources);
+  document.getElementById("btnAddYtChannel").addEventListener("click", addYtChannel);
+
+  // Logs
+  document.getElementById("logSeverity").addEventListener("change", loadLogs);
+  document.getElementById("logModule").addEventListener("change", loadLogs);
+  document.getElementById("logSearch").addEventListener("input", () => {
+    clearTimeout(window._logSrchT);
+    window._logSrchT = setTimeout(loadLogs, 250);
+  });
+  document.getElementById("btnRefreshLogs").addEventListener("click", () => { loadLogs(); loadJobsHistory(); });
+  document.getElementById("btnDownloadLogs").addEventListener("click", () => {
+    window.location.href = `/api/logs/download?token=${encodeURIComponent(STATE.token)}`;
+  });
+  document.getElementById("btnClearLogs").addEventListener("click", async () => {
+    if (!confirm("Limpar o arquivo de log atual?")) return;
+    await apiFetch("/api/logs/clear", { method: "POST" });
+    loadLogs();
+  });
+
+  // Configurações: Motor & Agendamento
+  document.getElementById("btnSaveScraping").addEventListener("click", () => {
+    saveSettingsBlock({
+      headless_mode: document.getElementById("cfgHeadless").checked,
+      block_heavy_assets: document.getElementById("cfgBlockAssets").checked,
+      schedule_enabled: document.getElementById("cfgScheduleEnabled").checked,
+      schedule_time: document.getElementById("cfgScheduleTime").value || "09:00",
+      default_window_days: parseInt(document.getElementById("cfgWindowDays").value || "1", 10),
+      request_timeout_sec: parseInt(document.getElementById("cfgTimeout").value || "30", 10),
+      max_retries: parseInt(document.getElementById("cfgRetries").value || "2", 10),
+      user_agent: document.getElementById("cfgUserAgent").value.trim(),
+    }, "Configurações do motor e agendamento salvas!");
+  });
+
+  // Configurações: Excel Mestre
+  document.getElementById("btnTestExcelPath").addEventListener("click", async () => {
+    const box = document.getElementById("excelTestResult");
+    box.classList.remove("hidden");
+    try {
+      const res = await apiFetch("/api/export/validate-path", {
+        method: "POST",
+        body: JSON.stringify({ file_path: document.getElementById("cfgExcelPath").value.trim() }),
+      });
+      box.style.color = res.success ? "#34d399" : "#fca5a5";
+      box.textContent = res.success ? `✅ ${res.message}` : `❌ ${res.error}`;
+    } catch (err) {
+      box.style.color = "#fca5a5";
+      box.textContent = `❌ ${err.message}`;
+    }
+  });
+
+  document.getElementById("btnSaveExcelCfg").addEventListener("click", () => {
+    saveSettingsBlock({
+      excel_master_path: document.getElementById("cfgExcelPath").value.trim(),
+      excel_auto_append: document.getElementById("cfgExcelAutoAppend").checked,
+      excel_auto_backup: document.getElementById("cfgExcelAutoBackup").checked,
+    }, "Configuração da planilha mestre Excel salva!");
+  });
+
+  // Configurações: APIs
+  document.getElementById("btnSaveApis").addEventListener("click", () => {
+    saveSettingsBlock({
+      youtube_api_key: document.getElementById("cfgYoutubeKey").value.trim(),
+      gemini_api_key: document.getElementById("cfgGeminiKey").value.trim(),
+      gemini_enabled: document.getElementById("cfgGeminiEnabled").checked,
+      gemini_model: document.getElementById("cfgGeminiModel").value,
+    }, "Chaves de API salvas com segurança!");
+  });
+
+  document.getElementById("btnTestYoutube").addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/settings/test-youtube", {
+        method: "POST",
+        body: JSON.stringify({ api_key: document.getElementById("cfgYoutubeKey").value.trim() }),
+      });
+      showToast(res.success ? res.message : res.error, res.success ? "success" : "error");
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  document.getElementById("btnTestGemini").addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/settings/test-gemini", {
+        method: "POST",
+        body: JSON.stringify({
+          api_key: document.getElementById("cfgGeminiKey").value.trim(),
+          model: document.getElementById("cfgGeminiModel").value,
+        }),
+      });
+      showToast(res.success ? res.message : res.error, res.success ? "success" : "error");
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  // Dicionários
+  document.getElementById("btnAddPrefix").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/prefixes", {
+        method: "POST",
+        body: JSON.stringify({
+          code: document.getElementById("prefCode").value.trim(),
+          modality: document.getElementById("prefModality").value.trim(),
+          color: document.getElementById("prefColor").value,
+          keywords: document.getElementById("prefKeywords").value.trim(),
+          is_individual: document.getElementById("prefIndividual").checked,
+        }),
+      });
+      document.getElementById("prefCode").value = "";
+      document.getElementById("prefModality").value = "";
+      document.getElementById("prefKeywords").value = "";
+      showToast("Prefixo canônico salvo!", "success");
+      loadPrefixes();
+      loadDictionaryTables();
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  document.getElementById("btnAddAlias").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/aliases", {
+        method: "POST",
+        body: JSON.stringify({
+          alias: document.getElementById("aliasRaw").value.trim(),
+          canonical: document.getElementById("aliasCanonical").value.trim(),
+        }),
+      });
+      document.getElementById("aliasRaw").value = "";
+      document.getElementById("aliasCanonical").value = "";
+      showToast("Alias de emissora salvo!", "success");
+      loadDictionaryTables();
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  // LDAP & Usuários
+  document.getElementById("btnSaveLdap").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/ldap/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          is_active: document.getElementById("ldapActive").checked,
+          name: document.getElementById("ldapName").value.trim(),
+          server: document.getElementById("ldapServer").value.trim(),
+          port: parseInt(document.getElementById("ldapPort").value || "389", 10),
+          timeout_sec: parseInt(document.getElementById("ldapTimeout").value || "5", 10),
+          bind_user: document.getElementById("ldapBindUser").value.trim(),
+          bind_password: document.getElementById("ldapBindPass").value,
+          base_dn: document.getElementById("ldapBaseDn").value.trim(),
+          default_role: document.getElementById("ldapDefaultRole").value,
+        }),
+      });
+      showToast("Configuração Active Directory (LDAP) salva!", "success");
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  document.getElementById("btnTestLdap").addEventListener("click", async () => {
+    showToast("Testando conectividade LDAP...", "info");
+    try {
+      const res = await apiFetch("/api/ldap/test", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("ldapName").value.trim(),
+          server: document.getElementById("ldapServer").value.trim(),
+          port: parseInt(document.getElementById("ldapPort").value || "389", 10),
+          timeout_sec: parseInt(document.getElementById("ldapTimeout").value || "5", 10),
+          bind_user: document.getElementById("ldapBindUser").value.trim(),
+          bind_password: document.getElementById("ldapBindPass").value,
+        }),
+      });
+      showToast(res.success ? res.message : res.error, res.success ? "success" : "error");
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  document.getElementById("btnCreateUser").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username: document.getElementById("newUserUsername").value.trim(),
+          full_name: document.getElementById("newUserFullName").value.trim(),
+          email: document.getElementById("newUserEmail").value.trim(),
+          auth_type: document.getElementById("newUserAuthType").value,
+          role: document.getElementById("newUserRole").value,
+          password: document.getElementById("newUserPass").value,
+        }),
+      });
+      document.getElementById("newUserUsername").value = "";
+      document.getElementById("newUserFullName").value = "";
+      document.getElementById("newUserEmail").value = "";
+      document.getElementById("newUserPass").value = "";
+      showToast("Usuário adicionado com sucesso!", "success");
+      loadLdapAndUsers();
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  checkSessionAndBoot();
+});
