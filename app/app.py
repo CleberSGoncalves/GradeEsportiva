@@ -322,6 +322,17 @@ def api_me(user: Dict[str, Any] = Depends(get_current_user)):
 
 # --- Consulta Auxiliar de Eventos Filtrados ---
 
+ALLOWED_SORT_COLUMNS = {
+    "event_date": "event_date_iso",
+    "broadcaster": "LOWER(broadcaster)",
+    "event_time": "event_time",
+    "home_team": "LOWER(home_team)",
+    "away_team": "LOWER(away_team)",
+    "championship": "LOWER(championship)",
+    "source_name": "LOWER(source_name)",
+}
+
+
 def _query_events(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
@@ -332,6 +343,15 @@ def _query_events(
     search: Optional[str] = None,
     limit: int = 500,
     offset: int = 0,
+    sort_by: Optional[str] = None,
+    sort_dir: Optional[str] = None,
+    col_date: Optional[str] = None,
+    col_broadcaster: Optional[str] = None,
+    col_time: Optional[str] = None,
+    col_home: Optional[str] = None,
+    col_away: Optional[str] = None,
+    col_championship: Optional[str] = None,
+    col_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     clauses = ["1=1"]
     params: List[Any] = []
@@ -359,12 +379,47 @@ def _query_events(
         clauses.append("(home_team LIKE ? OR away_team LIKE ? OR championship LIKE ? OR broadcaster LIKE ? OR raw_title LIKE ?)")
         params.extend([q, q, q, q, q])
 
+    # Filtros dedicados por coluna do grid
+    if col_date and col_date.strip():
+        clauses.append("(event_date LIKE ? OR event_date_iso LIKE ?)")
+        v = f"%{col_date.strip()}%"
+        params.extend([v, v])
+    if col_broadcaster and col_broadcaster.strip():
+        clauses.append("broadcaster LIKE ?")
+        params.append(f"%{col_broadcaster.strip()}%")
+    if col_time and col_time.strip():
+        clauses.append("event_time LIKE ?")
+        params.append(f"%{col_time.strip()}%")
+    if col_home and col_home.strip():
+        clauses.append("home_team LIKE ?")
+        params.append(f"%{col_home.strip()}%")
+    if col_away and col_away.strip():
+        av = col_away.strip().lower()
+        if av in ("-", "—", "vazio"):
+            clauses.append("(away_team IS NULL OR TRIM(away_team) = '')")
+        else:
+            clauses.append("away_team LIKE ?")
+            params.append(f"%{col_away.strip()}%")
+    if col_championship and col_championship.strip():
+        clauses.append("championship LIKE ?")
+        params.append(f"%{col_championship.strip()}%")
+    if col_source and col_source.strip():
+        clauses.append("(source_name LIKE ? OR source_slug LIKE ?)")
+        sv = f"%{col_source.strip()}%"
+        params.extend([sv, sv])
+
+    direction = "DESC" if (sort_dir or "").lower() == "desc" else "ASC"
+    if sort_by and sort_by in ALLOWED_SORT_COLUMNS:
+        order_sql = f"{ALLOWED_SORT_COLUMNS[sort_by]} {direction}, event_date_iso DESC, event_time ASC"
+    else:
+        order_sql = "event_date_iso DESC, event_time ASC, broadcaster ASC"
+
     where_sql = " AND ".join(clauses)
     with get_conn() as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params).fetchone()[0]
         rows = conn.execute(
             f"""SELECT * FROM events WHERE {where_sql}
-                ORDER BY event_date_iso DESC, event_time ASC, broadcaster ASC
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?""",
             params + [limit, offset],
         ).fetchall()
@@ -488,11 +543,25 @@ def api_list_events(
     championship: Optional[str] = None,
     source: Optional[str] = None,
     search: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    sort_dir: Optional[str] = None,
+    col_date: Optional[str] = None,
+    col_broadcaster: Optional[str] = None,
+    col_time: Optional[str] = None,
+    col_home: Optional[str] = None,
+    col_away: Optional[str] = None,
+    col_championship: Optional[str] = None,
+    col_source: Optional[str] = None,
     limit: int = Query(default=500, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
     user: Dict[str, Any] = Depends(get_current_user),
 ):
-    data = _query_events(date_from, date_to, broadcaster, prefix, championship, source, search, limit, offset)
+    data = _query_events(
+        date_from, date_to, broadcaster, prefix, championship, source, search, limit, offset,
+        sort_by=sort_by, sort_dir=sort_dir,
+        col_date=col_date, col_broadcaster=col_broadcaster, col_time=col_time,
+        col_home=col_home, col_away=col_away, col_championship=col_championship, col_source=col_source,
+    )
     return {"success": True, **data}
 
 
@@ -644,9 +713,23 @@ def api_export_excel(
     broadcaster: Optional[str] = None,
     prefix: Optional[str] = None,
     search: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    sort_dir: Optional[str] = None,
+    col_date: Optional[str] = None,
+    col_broadcaster: Optional[str] = None,
+    col_time: Optional[str] = None,
+    col_home: Optional[str] = None,
+    col_away: Optional[str] = None,
+    col_championship: Optional[str] = None,
+    col_source: Optional[str] = None,
     user: Dict[str, Any] = Depends(get_current_user),
 ):
-    data = _query_events(date_from, date_to, broadcaster, prefix, None, None, search, limit=50000, offset=0)
+    data = _query_events(
+        date_from, date_to, broadcaster, prefix, None, None, search, limit=50000, offset=0,
+        sort_by=sort_by, sort_dir=sort_dir,
+        col_date=col_date, col_broadcaster=col_broadcaster, col_time=col_time,
+        col_home=col_home, col_away=col_away, col_championship=col_championship, col_source=col_source,
+    )
     xlsx_bytes = build_canonical_workbook_bytes(data["events"])
     label = date_from or datetime.now(BRT).strftime("%Y-%m-%d")
     if date_to and date_to != date_from:
@@ -676,6 +759,15 @@ def api_export_append_master(
         broadcaster=body.get("broadcaster"),
         prefix=body.get("prefix"),
         search=body.get("search"),
+        sort_by=body.get("sort_by"),
+        sort_dir=body.get("sort_dir"),
+        col_date=body.get("col_date"),
+        col_broadcaster=body.get("col_broadcaster"),
+        col_time=body.get("col_time"),
+        col_home=body.get("col_home"),
+        col_away=body.get("col_away"),
+        col_championship=body.get("col_championship"),
+        col_source=body.get("col_source"),
         limit=50000,
     )
     stats = append_events_to_file(
@@ -694,12 +786,26 @@ async def api_export_append_upload(
     broadcaster: Optional[str] = Form(default=None),
     prefix: Optional[str] = Form(default=None),
     search: Optional[str] = Form(default=None),
+    sort_by: Optional[str] = Form(default=None),
+    sort_dir: Optional[str] = Form(default=None),
+    col_date: Optional[str] = Form(default=None),
+    col_broadcaster: Optional[str] = Form(default=None),
+    col_time: Optional[str] = Form(default=None),
+    col_home: Optional[str] = Form(default=None),
+    col_away: Optional[str] = Form(default=None),
+    col_championship: Optional[str] = Form(default=None),
+    col_source: Optional[str] = Form(default=None),
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="Envie um arquivo Excel válido (.xlsx).")
     raw_bytes = await file.read()
-    data = _query_events(date_from, date_to, broadcaster, prefix, None, None, search, limit=50000)
+    data = _query_events(
+        date_from, date_to, broadcaster, prefix, None, None, search, limit=50000,
+        sort_by=sort_by, sort_dir=sort_dir,
+        col_date=col_date, col_broadcaster=col_broadcaster, col_time=col_time,
+        col_home=col_home, col_away=col_away, col_championship=col_championship, col_source=col_source,
+    )
     try:
         out_bytes, stats = append_events_to_bytes(raw_bytes, data["events"])
     except Exception as exc:

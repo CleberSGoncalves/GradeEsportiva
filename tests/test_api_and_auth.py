@@ -85,6 +85,25 @@ def test_full_api_auth_settings_events_export_logs():
         c_dup = client.post("/api/events", headers=ah, json=ev_payload)
         assert c_dup.status_code == 409
 
+        # 6b. Segundo evento para testar ordenação e filtros dedicados por coluna
+        c2 = client.post("/api/events", headers=ah, json={
+            "event_date": "25/03/2026",
+            "broadcaster": "CazéTV",
+            "event_time": "18:00",
+            "home_team": "Atlético-MG",
+            "away_team": "Cruzeiro",
+            "championship": "FUT MINEIRO",
+        })
+        assert c2.status_code == 200
+
+        sorted_asc = client.get("/api/events?date_from=2026-03-25&date_to=2026-03-25&sort_by=home_team&sort_dir=asc", headers=ah).json()["events"]
+        assert sorted_asc[0]["home_team"] == "Atlético-MG"
+        sorted_desc = client.get("/api/events?date_from=2026-03-25&date_to=2026-03-25&sort_by=home_team&sort_dir=desc", headers=ah).json()["events"]
+        assert sorted_desc[0]["home_team"] == "Flamengo"
+
+        col_flt = client.get("/api/events?col_broadcaster=CazéTV&col_time=18:00", headers=ah).json()["events"]
+        assert len(col_flt) == 1 and col_flt[0]["home_team"] == "Atlético-MG"
+
         # 7. Dashboard summary reflete o evento
         dash = client.get("/api/dashboard/summary?date_from=2026-03-25&date_to=2026-03-25", headers=ah)
         assert dash.status_code == 200

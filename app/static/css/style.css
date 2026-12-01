@@ -574,6 +574,61 @@ thead th {
   white-space: nowrap;
 }
 
+thead th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.15s, background 0.15s;
+}
+
+thead th.sortable:hover {
+  color: #f8fafc;
+  background: rgba(30, 41, 59, 0.95);
+}
+
+thead th.sortable.sort-active {
+  color: #60a5fa;
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.sort-ind {
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 10px;
+  opacity: 0.45;
+}
+
+thead th.sortable.sort-active .sort-ind {
+  opacity: 1;
+  color: #60a5fa;
+}
+
+tr.grid-filter-row th {
+  padding: 5px 8px;
+  background: rgba(10, 14, 23, 0.92);
+  border-bottom: 1px solid var(--border-strong);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.col-filter-input {
+  width: 100%;
+  min-width: 68px;
+  padding: 4px 7px !important;
+  font-size: 11.5px !important;
+  border-radius: 5px !important;
+  background: rgba(15, 23, 42, 0.95) !important;
+  border: 1px solid rgba(148, 163, 184, 0.2) !important;
+}
+
+.col-filter-input:focus {
+  border-color: var(--accent-blue) !important;
+}
+
+.col-filter-input.has-value {
+  border-color: rgba(16, 185, 129, 0.6) !important;
+  background: rgba(16, 185, 129, 0.08) !important;
+}
+
 tbody td {
   padding: 9px 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.04);

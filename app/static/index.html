@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Central de Grade Esportiva — IBOPE Repucom</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=1.0.2">
+  <link rel="stylesheet" href="/static/css/style.css?v=1.0.3">
 </head>
 <body>
 
@@ -165,23 +165,36 @@
           </div>
 
           <div class="table-wrap">
-            <table>
+            <table id="eventsGridTable">
               <thead>
                 <tr>
-                  <th>DATA</th>
-                  <th>EMISSORA</th>
-                  <th>HORA</th>
-                  <th>TIME CASA</th>
-                  <th>TIME VISITANTE</th>
-                  <th>CAMPEONATO</th>
-                  <th>FONTE OFICIAL</th>
+                  <th class="sortable" data-sort="event_date" title="Clique para ordenar por Data">DATA<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="broadcaster" title="Clique para ordenar por Emissora">EMISSORA<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="event_time" title="Clique para ordenar por Horário">HORA<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="home_team" title="Clique para ordenar por Time Casa">TIME CASA<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="away_team" title="Clique para ordenar por Time Visitante">TIME VISITANTE<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="championship" title="Clique para ordenar por Campeonato">CAMPEONATO<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="source_name" title="Clique para ordenar por Fonte Oficial">FONTE OFICIAL<span class="sort-ind">⇅</span></th>
                   <th style="width:92px;">AÇÕES</th>
+                </tr>
+                <tr class="grid-filter-row">
+                  <th><input type="text" id="colFilterDate" class="col-filter-input" data-col="col_date" placeholder="DD/MM..."></th>
+                  <th><input type="text" id="colFilterBroadcaster" class="col-filter-input" data-col="col_broadcaster" list="dlBroadcasters" placeholder="Emissora..."></th>
+                  <th><input type="text" id="colFilterTime" class="col-filter-input" data-col="col_time" placeholder="HH:MM..."></th>
+                  <th><input type="text" id="colFilterHome" class="col-filter-input" data-col="col_home" placeholder="Mandante..."></th>
+                  <th><input type="text" id="colFilterAway" class="col-filter-input" data-col="col_away" placeholder="Visitante / -"></th>
+                  <th><input type="text" id="colFilterChampionship" class="col-filter-input" data-col="col_championship" list="dlChampionships" placeholder="Campeonato..."></th>
+                  <th><input type="text" id="colFilterSource" class="col-filter-input" data-col="col_source" list="dlSources" placeholder="Fonte..."></th>
+                  <th style="text-align:center;"><button id="btnClearColFilters" class="btn btn-ghost btn-sm" title="Limpar filtros e ordenação das colunas" style="padding:3px 7px;">✕</button></th>
                 </tr>
               </thead>
               <tbody id="eventsTableBody">
                 <tr><td colspan="8" class="empty-state">Carregando grade esportiva...</td></tr>
               </tbody>
             </table>
+            <datalist id="dlBroadcasters"></datalist>
+            <datalist id="dlChampionships"></datalist>
+            <datalist id="dlSources"></datalist>
           </div>
         </div>
       </section>
@@ -854,6 +867,6 @@
   <!-- TOASTS -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/app.js?v=1.0.2"></script>
+  <script src="/static/js/app.js?v=1.0.3"></script>
 </body>
 </html>

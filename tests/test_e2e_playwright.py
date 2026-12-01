@@ -133,6 +133,21 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.wait_for_selector("text=São Paulo", timeout=6000)
             assert "FUT" in page.locator("#eventsTableBody").inner_text()
 
+            # 3b. Valida ordenação clicável e filtro por coluna no grid principal
+            page.click("#eventsGridTable th[data-sort='home_team']")
+            assert "▲" in page.locator("#eventsGridTable th[data-sort='home_team']").inner_text()
+            page.click("#eventsGridTable th[data-sort='home_team']")
+            assert "▼" in page.locator("#eventsGridTable th[data-sort='home_team']").inner_text()
+
+            page.fill("#colFilterHome", "sao paulo")
+            page.wait_for_timeout(200)
+            assert "São Paulo" in page.locator("#eventsTableBody").inner_text()
+            page.fill("#colFilterHome", "TIME_INEXISTENTE_XYZ")
+            page.wait_for_timeout(200)
+            assert "Nenhum evento corresponde" in page.locator("#eventsTableBody").inner_text()
+            page.click("#btnClearColFilters")
+            page.wait_for_selector("#eventsTableBody >> text=São Paulo", timeout=4000)
+
             # 4. Aba 2: Fontes & Site Learner Studio
             page.click("button[data-tab='sources']")
             page.wait_for_selector("#tab-sources:not(.hidden)")

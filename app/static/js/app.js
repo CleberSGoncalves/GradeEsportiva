@@ -11,6 +11,17 @@ const STATE = {
   prefixColors: {},
   sources: [],
   events: [],
+  sortBy: "",
+  sortDir: "asc",
+  colFilters: {
+    col_date: "",
+    col_broadcaster: "",
+    col_time: "",
+    col_home: "",
+    col_away: "",
+    col_championship: "",
+    col_source: "",
+  },
   settings: null,
   learnerLastResult: null,
   learnerEditSourceId: null,
@@ -524,7 +535,15 @@ window.quickFilterPrefix = function (pref) {
   loadEventsTable();
 };
 
-function buildEventFilterParams() {
+function normTxt(str) {
+  return String(str ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function buildEventFilterParams(includeColumnAndSort = true) {
   const qs = new URLSearchParams();
   if (STATE.dateFrom) qs.set("date_from", STATE.dateFrom);
   if (STATE.dateTo) qs.set("date_to", STATE.dateTo);
@@ -534,23 +553,137 @@ function buildEventFilterParams() {
   if (bc && bc !== "ALL") qs.set("broadcaster", bc);
   if (pr && pr !== "ALL") qs.set("prefix", pr);
   if (search) qs.set("search", search);
+
+  if (includeColumnAndSort) {
+    if (STATE.sortBy) {
+      qs.set("sort_by", STATE.sortBy);
+      qs.set("sort_dir", STATE.sortDir);
+    }
+    Object.entries(STATE.colFilters || {}).forEach(([k, v]) => {
+      if (v && v.trim()) qs.set(k, v.trim());
+    });
+  }
   return qs;
 }
 
-async function loadEventsTable() {
-  const qs = buildEventFilterParams();
-  const res = await apiFetch(`/api/events?${qs.toString()}`);
-  STATE.events = res.events || [];
-  document.getElementById("tableCountBadge").textContent = `${res.total} registro(s)`;
+function populateGridDatalists(events) {
+  const fillDl = (id, values) => {
+    const dl = document.getElementById(id);
+    if (!dl) return;
+    const uniq = Array.from(new Set(values.filter(Boolean))).sort((a, b) => a.localeCompare(b, "pt-BR"));
+    dl.innerHTML = uniq.map((v) => `<option value="${esc(v)}"></option>`).join("");
+  };
+  fillDl("dlBroadcasters", events.map((e) => e.broadcaster));
+  fillDl("dlChampionships", events.map((e) => e.championship));
+  fillDl("dlSources", events.map((e) => e.source_name || e.source_slug || "Oficial"));
+}
+
+function updateSortIndicators() {
+  document.querySelectorAll("#eventsGridTable thead th.sortable").forEach((th) => {
+    const col = th.dataset.sort;
+    const ind = th.querySelector(".sort-ind");
+    const isAct = STATE.sortBy === col;
+    th.classList.toggle("sort-active", isAct);
+    if (ind) {
+      ind.textContent = !isAct ? "⇅" : (STATE.sortDir === "asc" ? "▲" : "▼");
+    }
+  });
+}
+
+function toggleGridSort(col) {
+  if (STATE.sortBy !== col) {
+    STATE.sortBy = col;
+    STATE.sortDir = "asc";
+  } else if (STATE.sortDir === "asc") {
+    STATE.sortDir = "desc";
+  } else {
+    STATE.sortBy = "";
+    STATE.sortDir = "asc";
+  }
+  updateSortIndicators();
+  renderEventsGrid();
+}
+
+function clearColumnFiltersAndSort() {
+  STATE.sortBy = "";
+  STATE.sortDir = "asc";
+  Object.keys(STATE.colFilters).forEach((k) => { STATE.colFilters[k] = ""; });
+  document.querySelectorAll(".col-filter-input").forEach((inp) => {
+    inp.value = "";
+    inp.classList.remove("has-value");
+  });
+  updateSortIndicators();
+  renderEventsGrid();
+}
+
+function renderEventsGrid() {
+  const f = STATE.colFilters;
+  const fDate = normTxt(f.col_date);
+  const fBc = normTxt(f.col_broadcaster);
+  const fTime = normTxt(f.col_time);
+  const fHome = normTxt(f.col_home);
+  const fAway = normTxt(f.col_away);
+  const fComp = normTxt(f.col_championship);
+  const fSrc = normTxt(f.col_source);
+
+  const hasColFilter = Boolean(fDate || fBc || fTime || fHome || fAway || fComp || fSrc);
+
+  let rows = STATE.events.filter((ev) => {
+    if (fDate && !normTxt(ev.event_date).includes(fDate) && !normTxt(ev.event_date_iso).includes(fDate)) return false;
+    if (fBc && !normTxt(ev.broadcaster).includes(fBc)) return false;
+    if (fTime && !normTxt(ev.event_time).includes(fTime)) return false;
+    if (fHome && !normTxt(ev.home_team).includes(fHome)) return false;
+    if (fAway) {
+      if (fAway === "-" || fAway === "—" || fAway === "vazio") {
+        if ((ev.away_team || "").trim() !== "") return false;
+      } else if (!normTxt(ev.away_team).includes(fAway)) {
+        return false;
+      }
+    }
+    if (fComp && !normTxt(ev.championship).includes(fComp)) return false;
+    if (fSrc && !normTxt(ev.source_name || ev.source_slug || "Oficial").includes(fSrc)) return false;
+    return true;
+  });
+
+  if (STATE.sortBy) {
+    const dir = STATE.sortDir === "desc" ? -1 : 1;
+    const key = STATE.sortBy;
+    rows = rows.slice().sort((a, b) => {
+      let va, vb;
+      if (key === "event_date") {
+        va = `${a.event_date_iso || ""} ${a.event_time || ""}`;
+        vb = `${b.event_date_iso || ""} ${b.event_time || ""}`;
+        return va.localeCompare(vb) * dir;
+      }
+      if (key === "event_time") {
+        va = `${a.event_time || ""} ${a.event_date_iso || ""}`;
+        vb = `${b.event_time || ""} ${b.event_date_iso || ""}`;
+        return va.localeCompare(vb) * dir;
+      }
+      va = String(a[key] || "");
+      vb = String(b[key] || "");
+      return va.localeCompare(vb, "pt-BR", { sensitivity: "base" }) * dir;
+    });
+  }
+
+  const totalBase = STATE.events.length;
+  document.getElementById("tableCountBadge").textContent = hasColFilter
+    ? `${rows.length} de ${totalBase} registro(s)`
+    : `${totalBase} registro(s)`;
+
   const tbody = document.getElementById("eventsTableBody");
   const isViewer = STATE.user?.role === "visualizador";
 
-  if (!STATE.events.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Nenhum evento encontrado para o período/filtros selecionados. Clique em <strong>▶ Coletar Agora</strong> ou ajuste o período.</td></tr>`;
-    return res;
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">${
+      hasColFilter
+        ? "Nenhum evento corresponde aos filtros aplicados nas colunas. Clique no <strong>✕</strong> para limpar."
+        : "Nenhum evento encontrado para o período/filtros selecionados. Clique em <strong>▶ Coletar Agora</strong> ou ajuste o período."
+    }</td></tr>`;
+    return;
   }
 
-  tbody.innerHTML = STATE.events.map((ev) => {
+  tbody.innerHTML = rows.map((ev) => {
     const pColor = STATE.prefixColors[ev.prefix_code] || "#3b82f6";
     const awayDisplay = ev.away_team ? esc(ev.away_team) : `<span style="color:var(--text-muted);">—</span>`;
     const compBody = ev.championship.startsWith(ev.prefix_code + " ")
@@ -575,6 +708,15 @@ async function loadEventsTable() {
       <td style="white-space:nowrap;">${actions}</td>
     </tr>`;
   }).join("");
+}
+
+async function loadEventsTable() {
+  const qs = buildEventFilterParams(false);
+  const res = await apiFetch(`/api/events?${qs.toString()}`);
+  STATE.events = res.events || [];
+  populateGridDatalists(STATE.events);
+  updateSortIndicators();
+  renderEventsGrid();
   return res;
 }
 
@@ -1426,8 +1568,23 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("filterBroadcaster").value = "ALL";
     document.getElementById("filterPrefix").value = "ALL";
     document.getElementById("filterSearch").value = "";
+    clearColumnFiltersAndSort();
     loadEventsTable();
   });
+
+  // Ordenação clicável e filtros por coluna no grid principal
+  document.querySelectorAll("#eventsGridTable thead th.sortable").forEach((th) => {
+    th.addEventListener("click", () => toggleGridSort(th.dataset.sort));
+  });
+  document.querySelectorAll(".col-filter-input").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const colKey = inp.dataset.col;
+      STATE.colFilters[colKey] = inp.value;
+      inp.classList.toggle("has-value", Boolean(inp.value.trim()));
+      renderEventsGrid();
+    });
+  });
+  document.getElementById("btnClearColFilters")?.addEventListener("click", clearColumnFiltersAndSort);
 
   document.getElementById("btnOpenCollectModal").addEventListener("click", openCollectModal);
   document.getElementById("btnStartCollect").addEventListener("click", startCollectionJob);
