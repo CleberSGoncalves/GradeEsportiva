@@ -33,7 +33,7 @@ from app.database import (
 )
 from app.auth import (
     ensure_default_admin, authenticate_user, create_session, revoke_session,
-    validate_session, list_users, create_user, update_user,
+    validate_session, list_users, create_user, update_user, delete_user, sync_configured_ldap_admins,
 )
 from app.ldap_manager import (
     get_ldap_config, save_ldap_config, test_ldap_connection, search_ldap_directory,
@@ -1067,14 +1067,31 @@ def api_delete_alias(alias: str, user: Dict[str, Any] = Depends(require_admin)):
 # --- Active Directory (LDAP) & Usuários ---
 
 @app.get("/api/ldap/config")
-def api_get_ldap(user: Dict[str, Any] = Depends(require_admin)):
-    return {"success": True, "config": get_ldap_config(mask_password=True)}
+def api_get_ldap(user: Dict[str, Any] = Depends(get_current_user)):
+    cfg = get_ldap_config(mask_password=True)
+    is_admin = user.get("role") == "admin"
+    if not is_admin:
+        # Retorna visão segura somente-leitura sem credenciais de bind
+        cfg = {
+            "name": cfg.get("name", ""),
+            "server": cfg.get("server", ""),
+            "port": cfg.get("port", 389),
+            "timeout_sec": cfg.get("timeout_sec", 5),
+            "base_dn": cfg.get("base_dn", ""),
+            "default_role": cfg.get("default_role", "operador"),
+            "admin_users": cfg.get("admin_users", []),
+            "is_active": cfg.get("is_active", True),
+            "bind_user": "(restrito a admin)",
+            "bind_password": "********",
+        }
+    return {"success": True, "config": cfg, "can_manage": is_admin}
 
 
 @app.put("/api/ldap/config")
 def api_save_ldap(body: Dict[str, Any], user: Dict[str, Any] = Depends(require_admin)):
     ok = save_ldap_config(body)
-    return {"success": ok, "config": get_ldap_config(mask_password=True)}
+    promoted = sync_configured_ldap_admins()
+    return {"success": ok, "promoted_admins": promoted, "config": get_ldap_config(mask_password=True)}
 
 
 @app.post("/api/ldap/test")
@@ -1088,8 +1105,23 @@ def api_search_ldap(q: str = Query(default=""), user: Dict[str, Any] = Depends(r
 
 
 @app.get("/api/users")
-def api_get_users(user: Dict[str, Any] = Depends(require_admin)):
-    return {"success": True, "users": list_users()}
+def api_get_users(user: Dict[str, Any] = Depends(get_current_user)):
+    is_admin = user.get("role") == "admin"
+    users = list_users()
+    if not is_admin:
+        users = [
+            {
+                "id": u["id"],
+                "username": u["username"],
+                "full_name": u["full_name"],
+                "role": u["role"],
+                "auth_type": u["auth_type"],
+                "is_active": u["is_active"],
+                "last_login": u.get("last_login"),
+            }
+            for u in users
+        ]
+    return {"success": True, "users": users, "can_manage": is_admin}
 
 
 @app.post("/api/users")
@@ -1107,6 +1139,14 @@ def api_update_user(user_id: int, req: UserUpdateRequest, user: Dict[str, Any] =
     if not ok:
         raise HTTPException(status_code=404, detail="Usuário não encontrado.")
     return {"success": True}
+
+
+@app.delete("/api/users/{user_id}")
+def api_delete_user(user_id: int, user: Dict[str, Any] = Depends(require_admin)):
+    ok, msg = delete_user(user_id, user["username"])
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"success": True, "message": msg}
 
 
 # --- Arquivos Estáticos & SPA ---

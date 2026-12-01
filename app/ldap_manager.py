@@ -28,8 +28,33 @@ DEFAULT_LDAP_CONFIG: Dict[str, Any] = {
     "email_attr": "mail",
     "auto_create_users": True,
     "default_role": "operador",
+    "admin_users": [],
     "is_active": True,
 }
+
+
+def normalize_admin_users_list(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        items = [x.strip().lower() for x in raw.replace(";", ",").split(",")]
+    elif isinstance(raw, list):
+        items = [str(x).strip().lower() for x in raw]
+    else:
+        items = []
+    out = []
+    for it in items:
+        clean = it.split("@")[0].split("\\")[-1].strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def is_configured_ldap_admin(username: str) -> bool:
+    if not username:
+        return False
+    base = username.strip().lower().split("@")[0].split("\\")[-1].strip()
+    cfg = get_ldap_config(mask_password=False)
+    admins = normalize_admin_users_list(cfg.get("admin_users", []))
+    return base in admins
 
 
 def get_ldap_config(mask_password: bool = True) -> Dict[str, Any]:
@@ -59,6 +84,9 @@ def save_ldap_config(new_config: Dict[str, Any]) -> bool:
     if new_config.get("bind_password") == "********":
         new_config = dict(new_config)
         new_config["bind_password"] = current.get("bind_password", "")
+    if "admin_users" in new_config:
+        new_config = dict(new_config)
+        new_config["admin_users"] = normalize_admin_users_list(new_config.get("admin_users"))
     current.update(new_config)
     try:
         LDAP_CONFIG_FILE.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")

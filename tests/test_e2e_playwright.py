@@ -165,6 +165,16 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.wait_for_timeout(500)
             assert "Headless ON" in page.locator("#navHeadlessBadge").inner_text()
 
+            # 6b. Sub-aba Active Directory & Usuários: busca no AD e promove a Admin em 1 clique
+            page.click("button[data-sub='ldap']")
+            page.wait_for_selector("#sub-ldap:not(.hidden)")
+            assert page.locator("#ldapAdminUsers").is_visible()
+            page.fill("#ldapSearchQuery", "cleber.e2e")
+            page.click("#btnSearchLdap")
+            page.wait_for_selector("#ldapSearchResults >> text=Tornar Admin", timeout=6000)
+            page.locator("#ldapSearchResults button:has-text('Tornar Admin')").first.click()
+            page.wait_for_selector("#usersBody >> text=cleber.e2e", timeout=6000)
+
             # 7. Exportação real de arquivo Excel .xlsx
             page.click("button[data-tab='dashboard']")
             page.click("#btnOpenExportModal")

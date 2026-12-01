@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Central de Grade Esportiva — IBOPE Repucom</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=1.0.1">
+  <link rel="stylesheet" href="/static/css/style.css?v=1.0.2">
 </head>
 <body>
 
@@ -383,6 +383,10 @@
       <!-- ABA 4: CONFIGURAÇÕES                                             -->
       <!-- ================================================================ -->
       <section id="tab-settings" class="tab-panel hidden">
+        <div id="settingsReadOnlyBanner" class="hidden" style="background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.45); color:#fde68a; border-radius:10px; padding:12px 16px; margin-bottom:14px; font-size:12.5px;">
+          🔒 <strong>Modo Somente Leitura nas Configurações:</strong> você está conectado como <span id="roRoleLabel" class="role-tag">OPERADOR</span>. Para alterar configurações ou definir quem são os <strong>Administradores</strong>, entre com uma conta Admin (ex.: <code>suportesmme</code>) e promova seu usuário de rede na aba <strong>Active Directory &amp; Usuários</strong>.
+        </div>
+
         <div class="settings-grid">
           <aside class="settings-nav">
             <button class="settings-nav-btn active" data-sub="scraping">🕵️ Motor &amp; Agendamento</button>
@@ -648,13 +652,28 @@
                 <input type="text" id="ldapBaseDn">
               </div>
 
+              <div class="form-group">
+                <label for="ldapAdminUsers">🛡️ Administradores Automáticos do Active Directory (logins separados por vírgula)</label>
+                <input type="text" id="ldapAdminUsers" placeholder="ex: cleber.goncalves, joao.silva (esses usuários da rede entram automaticamente como ADMIN)">
+              </div>
+
               <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:18px;">
-                <button id="btnSaveLdap" class="btn btn-primary">💾 Salvar LDAP</button>
-                <button id="btnTestLdap" class="btn btn-cyan">🔌 Testar Conexão AD</button>
+                <button id="btnSaveLdap" class="btn btn-primary admin-only-btn">💾 Salvar LDAP e Sincronizar Admins</button>
+                <button id="btnTestLdap" class="btn btn-cyan admin-only-btn">🔌 Testar Conexão AD</button>
               </div>
 
               <div class="card-header">
-                <div class="card-title">👥 Gestão de Usuários &amp; Permissões (RBAC)</div>
+                <div class="card-title">👥 Gestão de Usuários &amp; Administradores (RBAC)</div>
+              </div>
+
+              <!-- Busca Direta no Active Directory -->
+              <div id="ldapSearchBox" style="background:rgba(10,14,23,0.7); border:1px solid var(--border-color); border-radius:8px; padding:10px 12px; margin-bottom:12px;">
+                <label style="font-size:12px; font-weight:700; color:#93c5fd; display:block; margin-bottom:6px;">🔎 Buscar Usuário na Rede (Active Directory) para Promover ou Cadastrar</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="ldapSearchQuery" style="flex:1;" placeholder="Digite nome ou login de rede (ex: cleber)">
+                  <button id="btnSearchLdap" class="btn btn-cyan btn-sm admin-only-btn">Buscar no AD</button>
+                </div>
+                <div id="ldapSearchResults" style="margin-top:8px; display:flex; flex-direction:column; gap:6px;"></div>
               </div>
 
               <div class="form-row" style="margin-bottom:10px;">
@@ -666,17 +685,17 @@
                   <option value="local">Local (Contingência)</option>
                 </select>
                 <select id="newUserRole">
-                  <option value="operador">Operador</option>
-                  <option value="admin">Admin</option>
+                  <option value="admin">Administrador (Admin)</option>
+                  <option value="operador" selected>Operador</option>
                   <option value="visualizador">Visualizador</option>
                 </select>
                 <input type="password" id="newUserPass" placeholder="Senha (só se Local)">
-                <button id="btnCreateUser" class="btn btn-success btn-sm">+ Adicionar Usuário</button>
+                <button id="btnCreateUser" class="btn btn-success btn-sm admin-only-btn">+ Salvar / Promover Usuário</button>
               </div>
 
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th>USUÁRIO</th><th>NOME</th><th>TIPO</th><th>PERFIL</th><th>STATUS</th><th>ÚLTIMO LOGIN</th><th>AÇÃO</th></tr></thead>
+                  <thead><tr><th>USUÁRIO</th><th>NOME</th><th>TIPO</th><th>PERFIL</th><th>STATUS</th><th>ÚLTIMO LOGIN</th><th>AÇÕES</th></tr></thead>
                   <tbody id="usersBody"></tbody>
                 </table>
               </div>
@@ -835,6 +854,6 @@
   <!-- TOASTS -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/app.js?v=1.0.1"></script>
+  <script src="/static/js/app.js?v=1.0.2"></script>
 </body>
 </html>

@@ -8,11 +8,13 @@ import hmac
 import secrets
 import time
 from datetime import datetime
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 from app.config import DEFAULT_ADMIN_USER, DEFAULT_ADMIN_PASS
 from app.database import get_conn
-from app.ldap_manager import authenticate_ldap_user, get_ldap_config
+from app.ldap_manager import (
+    authenticate_ldap_user, get_ldap_config, is_configured_ldap_admin, normalize_admin_users_list,
+)
 from app.log_manager import get_logger
 
 logger = get_logger("Auth")
@@ -68,8 +70,11 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
                     return dict(user)
             elif user["auth_type"] == "ldap":
                 if authenticate_ldap_user(clean_user, password) or authenticate_ldap_user(base_user, password):
-                    conn.execute("UPDATE users SET last_login = ? WHERE id = ?", (now, user["id"]))
-                    return dict(user)
+                    new_role = "admin" if is_configured_ldap_admin(user["username"]) else user["role"]
+                    conn.execute("UPDATE users SET last_login = ?, role = ? WHERE id = ?", (now, new_role, user["id"]))
+                    updated_u = dict(user)
+                    updated_u["role"] = new_role
+                    return updated_u
 
     # Tentativa direta no Active Directory corporativo com auto-provisionamento
     ldap_cfg = get_ldap_config(mask_password=False)
@@ -77,9 +82,12 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
         ldap_info = authenticate_ldap_user(clean_user, password) or authenticate_ldap_user(base_user, password)
         if ldap_info and ldap_cfg.get("auto_create_users", True):
             effective = ldap_info.get("username", base_user)
-            default_role = ldap_cfg.get("default_role", "operador")
-            if default_role not in VALID_ROLES:
-                default_role = "operador"
+            if is_configured_ldap_admin(effective):
+                default_role = "admin"
+            else:
+                default_role = ldap_cfg.get("default_role", "operador")
+                if default_role not in VALID_ROLES:
+                    default_role = "operador"
             with get_conn() as conn:
                 conn.execute(
                     """INSERT INTO users (username, password_hash, full_name, email, role, auth_type, is_active, created_at, last_login)
@@ -87,6 +95,7 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
                        ON CONFLICT(username) DO UPDATE SET
                          full_name=excluded.full_name,
                          email=excluded.email,
+                         role=CASE WHEN excluded.role = 'admin' THEN 'admin' ELSE users.role END,
                          last_login=excluded.last_login""",
                     (effective, ldap_info.get("full_name", effective.title()), ldap_info.get("email", f"{effective}@ibope.com"), default_role, now, now),
                 )
@@ -160,17 +169,59 @@ def create_user(username: str, full_name: str, email: str, role: str, auth_type:
     pw_hash = hash_password(password) if auth_type == "local" else "LDAP_AUTH"
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO users (username, password_hash, full_name, email, role, auth_type, is_active, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 1, ?)""",
-            (uname, pw_hash, full_name.strip() or uname.title(), email.strip(), role, auth_type, now),
-        )
+        if auth_type == "ldap":
+            # Upsert inteligente para AD: se o usuário já fez login antes como operador, promove/atualiza imediatamente
+            conn.execute(
+                """INSERT INTO users (username, password_hash, full_name, email, role, auth_type, is_active, created_at)
+                   VALUES (?, 'LDAP_AUTH', ?, ?, ?, 'ldap', 1, ?)
+                   ON CONFLICT(username) DO UPDATE SET
+                     full_name=CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE users.full_name END,
+                     email=CASE WHEN excluded.email != '' THEN excluded.email ELSE users.email END,
+                     role=excluded.role,
+                     is_active=1""",
+                (uname, full_name.strip() or uname.title(), email.strip(), role, now),
+            )
+            conn.execute("UPDATE sessions SET role = ? WHERE LOWER(username) = LOWER(?)", (role, uname))
+        else:
+            conn.execute(
+                """INSERT INTO users (username, password_hash, full_name, email, role, auth_type, is_active, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?)""",
+                (uname, pw_hash, full_name.strip() or uname.title(), email.strip(), role, auth_type, now),
+            )
         row = conn.execute(
             "SELECT id, username, full_name, email, role, auth_type, is_active, created_at, last_login FROM users WHERE username = ?",
             (uname,),
         ).fetchone()
-        logger.info(f"Usuário criado: {uname} ({auth_type}/{role})")
+        logger.info(f"Usuário salvo/promovido: {uname} ({auth_type}/{role})")
         return dict(row)
+
+
+def sync_configured_ldap_admins() -> int:
+    """Promove automaticamente para admin todos os usuários já cadastrados que estejam na lista admin_users do LDAP."""
+    cfg = get_ldap_config(mask_password=False)
+    admins = normalize_admin_users_list(cfg.get("admin_users", []))
+    if not admins:
+        return 0
+    promoted = 0
+    with get_conn() as conn:
+        for uname in admins:
+            cur = conn.execute("UPDATE users SET role = 'admin', is_active = 1 WHERE LOWER(username) = LOWER(?)", (uname,))
+            conn.execute("UPDATE sessions SET role = 'admin' WHERE LOWER(username) = LOWER(?)", (uname,))
+            promoted += cur.rowcount
+    return promoted
+
+
+def delete_user(user_id: int, actor_username: str) -> Tuple[bool, str]:
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not existing:
+            return False, "Usuário não encontrado."
+        if existing["username"].lower() == (actor_username or "").lower():
+            return False, "Você não pode excluir sua própria conta conectada."
+        conn.execute("DELETE FROM sessions WHERE LOWER(username) = LOWER(?)", (existing["username"],))
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        logger.info(f"Usuário '{existing['username']}' excluído por {actor_username}.")
+        return True, "Usuário removido com sucesso."
 
 
 def update_user(user_id: int, role: Optional[str] = None, is_active: Optional[bool] = None, new_password: Optional[str] = None) -> bool:

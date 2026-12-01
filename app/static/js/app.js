@@ -1196,9 +1196,19 @@ async function loadSettingsAll() {
       : "Modo Local Gratuito (XHR + DOM)";
 
     loadDictionaryTables();
-    if (STATE.user?.role === "admin") {
-      loadLdapAndUsers();
+    loadLdapAndUsers();
+
+    const isAdmin = STATE.user?.role === "admin";
+    const roBanner = document.getElementById("settingsReadOnlyBanner");
+    if (roBanner) {
+      roBanner.classList.toggle("hidden", isAdmin);
+      const roLbl = document.getElementById("roRoleLabel");
+      if (roLbl) roLbl.textContent = (STATE.user?.role || "operador").toUpperCase();
     }
+    document.querySelectorAll(".admin-only-btn").forEach((b) => {
+      b.disabled = !isAdmin;
+      b.title = isAdmin ? "" : "Ação exclusiva para Administradores";
+    });
   } catch (err) {
     showToast(`Erro ao carregar configurações: ${err.message}`, "error");
   }
@@ -1259,6 +1269,8 @@ async function loadLdapAndUsers() {
   try {
     const [lRes, uRes] = await Promise.all([apiFetch("/api/ldap/config"), apiFetch("/api/users")]);
     const c = lRes.config || {};
+    const canManage = !!uRes.can_manage;
+
     document.getElementById("ldapActive").checked = !!c.is_active;
     document.getElementById("ldapName").value = c.name || "";
     document.getElementById("ldapServer").value = c.server || "";
@@ -1268,29 +1280,107 @@ async function loadLdapAndUsers() {
     document.getElementById("ldapBindPass").value = c.bind_password || "";
     document.getElementById("ldapBaseDn").value = c.base_dn || "";
     document.getElementById("ldapDefaultRole").value = c.default_role || "operador";
+    const admField = document.getElementById("ldapAdminUsers");
+    if (admField) {
+      admField.value = Array.isArray(c.admin_users) ? c.admin_users.join(", ") : (c.admin_users || "");
+    }
 
-    document.getElementById("usersBody").innerHTML = (uRes.users || []).map((u) => `<tr>
-      <td><strong>${esc(u.username)}</strong></td>
-      <td>${esc(u.full_name)}</td>
-      <td><span class="badge ${u.auth_type === "ldap" ? "badge-info" : "badge-bc"}">${u.auth_type.toUpperCase()}</span></td>
-      <td>
-        <select onchange="changeUserRole(${u.id}, this.value)" style="padding:3px 6px; font-size:11.5px;">
-          <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
-          <option value="operador" ${u.role === "operador" ? "selected" : ""}>operador</option>
-          <option value="visualizador" ${u.role === "visualizador" ? "selected" : ""}>visualizador</option>
-        </select>
-      </td>
-      <td><span class="badge ${u.is_active ? "badge-ok" : "badge-err"}">${u.is_active ? "Ativo" : "Inativo"}</span></td>
-      <td style="font-size:11.5px; color:var(--text-muted);">${esc(u.last_login || "—")}</td>
-      <td><button class="btn btn-ghost btn-sm" onclick="toggleUserActive(${u.id}, ${u.is_active ? "false" : "true"})">${u.is_active ? "Desativar" : "Ativar"}</button></td>
-    </tr>`).join("");
+    const users = uRes.users || [];
+    const tbody = document.getElementById("usersBody");
+    if (!users.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhum usuário cadastrado.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = users.map((u) => {
+      const roleCell = canManage
+        ? `<select onchange="changeUserRole(${u.id}, this.value)" style="padding:3px 6px; font-size:11.5px;">
+             <option value="admin" ${u.role === "admin" ? "selected" : ""}>🛡️ admin</option>
+             <option value="operador" ${u.role === "operador" ? "selected" : ""}>operador</option>
+             <option value="visualizador" ${u.role === "visualizador" ? "selected" : ""}>visualizador</option>
+           </select>`
+        : `<span class="badge ${u.role === "admin" ? "badge-ok" : "badge-info"}">${u.role === "admin" ? "🛡️ ADMIN" : esc(u.role.toUpperCase())}</span>`;
+
+      const actionCell = canManage
+        ? `<div style="display:flex; gap:5px; flex-wrap:wrap;">
+             ${u.role !== "admin" ? `<button class="btn btn-primary btn-sm" onclick="changeUserRole(${u.id}, 'admin', true)">🛡️ Tornar Admin</button>` : ""}
+             <button class="btn btn-ghost btn-sm" onclick="toggleUserActive(${u.id}, ${u.is_active ? "false" : "true"})">${u.is_active ? "Desativar" : "Ativar"}</button>
+             ${u.username.toLowerCase() !== (STATE.user?.username || "").toLowerCase() ? `<button class="btn btn-danger btn-sm" onclick="deleteUserAccount(${u.id}, '${esc(u.username)}')" title="Excluir">🗑</button>` : ""}
+           </div>`
+        : `<span style="font-size:11px; color:var(--text-muted);">Somente Admin</span>`;
+
+      return `<tr>
+        <td><strong>${esc(u.username)}</strong></td>
+        <td>${esc(u.full_name)}</td>
+        <td><span class="badge ${u.auth_type === "ldap" ? "badge-info" : "badge-bc"}">${esc(u.auth_type.toUpperCase())}</span></td>
+        <td>${roleCell}</td>
+        <td><span class="badge ${u.is_active ? "badge-ok" : "badge-err"}">${u.is_active ? "Ativo" : "Inativo"}</span></td>
+        <td style="font-size:11.5px; color:var(--text-muted);">${esc(u.last_login || "—")}</td>
+        <td>${actionCell}</td>
+      </tr>`;
+    }).join("");
   } catch (_) {}
 }
 
-window.changeUserRole = async function (id, role) {
+async function searchLdapDirectoryUI() {
+  const q = (document.getElementById("ldapSearchQuery")?.value || "").trim();
+  const box = document.getElementById("ldapSearchResults");
+  if (!q) {
+    showToast("Digite um nome ou login de rede para buscar no AD.", "warning");
+    return;
+  }
+  box.innerHTML = `<span style="font-size:12px; color:#93c5fd;">⏳ Buscando '${esc(q)}' no Active Directory...</span>`;
+  try {
+    const res = await apiFetch(`/api/ldap/search?q=${encodeURIComponent(q)}`);
+    const list = res.results || [];
+    if (!list.length) {
+      box.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">Nenhum usuário encontrado no AD.</span>`;
+      return;
+    }
+    box.innerHTML = list.map((u) => `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; padding:6px 10px; background:rgba(30,41,59,0.6); border-radius:6px;">
+        <div>
+          <strong style="color:#fff;">${esc(u.full_name)}</strong>
+          <code style="margin-left:6px; color:#93c5fd;">${esc(u.username)}</code>
+          <span style="font-size:11px; color:var(--text-muted); margin-left:6px;">${esc(u.email || "")} • ${esc(u.department || "")}</span>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn btn-primary btn-sm" onclick="quickAddAdUser('${esc(u.username)}','${esc(u.full_name)}','${esc(u.email)}','admin')">🛡️ Tornar Admin</button>
+          <button class="btn btn-ghost btn-sm" onclick="quickAddAdUser('${esc(u.username)}','${esc(u.full_name)}','${esc(u.email)}','operador')">+ Operador</button>
+        </div>
+      </div>`).join("");
+  } catch (err) {
+    box.innerHTML = `<span style="font-size:12px; color:#fca5a5;">${esc(err.message)}</span>`;
+  }
+}
+
+window.quickAddAdUser = async function (username, fullName, email, role) {
+  try {
+    await apiFetch("/api/users", {
+      method: "POST",
+      body: JSON.stringify({ username, full_name: fullName, email, role, auth_type: "ldap", password: "" }),
+    });
+    showToast(`Usuário '${username}' salvo com perfil ${role.toUpperCase()}!`, "success");
+    loadLdapAndUsers();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.changeUserRole = async function (id, role, reload = false) {
   try {
     await apiFetch(`/api/users/${id}`, { method: "PUT", body: JSON.stringify({ role }) });
-    showToast("Perfil de acesso atualizado!", "success");
+    showToast(`Perfil de acesso atualizado para ${role.toUpperCase()}!`, "success");
+    if (reload) loadLdapAndUsers();
+  } catch (err) { showToast(err.message, "error"); }
+};
+
+window.deleteUserAccount = async function (id, username) {
+  if (!confirm(`Remover o usuário '${username}'?`)) return;
+  try {
+    await apiFetch(`/api/users/${id}`, { method: "DELETE" });
+    showToast(`Usuário '${username}' removido.`, "info");
+    loadLdapAndUsers();
   } catch (err) { showToast(err.message, "error"); }
 };
 
@@ -1496,9 +1586,14 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // LDAP & Usuários
+  document.getElementById("btnSearchLdap")?.addEventListener("click", searchLdapDirectoryUI);
+  document.getElementById("ldapSearchQuery")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); searchLdapDirectoryUI(); }
+  });
+
   document.getElementById("btnSaveLdap").addEventListener("click", async () => {
     try {
-      await apiFetch("/api/ldap/config", {
+      const res = await apiFetch("/api/ldap/config", {
         method: "PUT",
         body: JSON.stringify({
           is_active: document.getElementById("ldapActive").checked,
@@ -1510,9 +1605,12 @@ document.addEventListener("DOMContentLoaded", () => {
           bind_password: document.getElementById("ldapBindPass").value,
           base_dn: document.getElementById("ldapBaseDn").value.trim(),
           default_role: document.getElementById("ldapDefaultRole").value,
+          admin_users: (document.getElementById("ldapAdminUsers")?.value || "").trim(),
         }),
       });
-      showToast("Configuração Active Directory (LDAP) salva!", "success");
+      const prom = res.promoted_admins ? ` (${res.promoted_admins} usuário(s) promovido(s) a Admin)` : "";
+      showToast(`Configuração Active Directory salva!${prom}`, "success");
+      loadLdapAndUsers();
     } catch (err) { showToast(err.message, "error"); }
   });
 

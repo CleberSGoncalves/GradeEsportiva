@@ -1,8 +1,8 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "app_name": "GradeEsportiva - Central de Grade Esportiva",
   "release_date": "2026-12-01",
   "port": 8095,
   "commit_sha": "auto",
-  "description": "Sistema de auto-update via GitHub, chave YouTube integrada e Channel IDs oficiais reais."
+  "description": "Gestão completa de Administradores AD (busca direta no Active Directory, lista de admins automáticos, promoção em 1 clique e aviso claro para não-admins)."
 }

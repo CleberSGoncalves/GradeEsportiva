@@ -108,10 +108,41 @@ def test_full_api_auth_settings_events_export_logs():
         assert up.status_code == 200
         assert int(up.headers.get("X-Grade-Appended", "0")) >= 1
 
-        # 9. LDAP Config + Logs API
+        # 9. LDAP Config + admin_users auto-promotion + AD upsert + read-only viewer visibility + Logs API
         ldap_r = client.get("/api/ldap/config", headers=ah)
         assert ldap_r.status_code == 200
         assert ldap_r.json()["config"]["name"] == "grupoibope.corp"
+        assert ldap_r.json()["can_manage"] is True
+
+        # Visualizador consegue ver a lista de usuários/admins em modo somente leitura sem vazar bind_user
+        v_users = client.get("/api/users", headers=vh)
+        assert v_users.status_code == 200
+        assert v_users.json()["can_manage"] is False
+        assert any(u["role"] == "admin" for u in v_users.json()["users"])
+        v_ldap = client.get("/api/ldap/config", headers=vh)
+        assert v_ldap.status_code == 200
+        assert v_ldap.json()["can_manage"] is False
+
+        # Cria usuário AD como operador e depois promove via admin_users no LDAP
+        ad_u = client.post("/api/users", headers=ah, json={
+            "username": "cleber.teste",
+            "full_name": "Cleber Teste",
+            "email": "cleber.teste@ibope.com",
+            "role": "operador",
+            "auth_type": "ldap",
+        })
+        assert ad_u.status_code == 200
+        assert ad_u.json()["user"]["role"] == "operador"
+
+        prom = client.put("/api/ldap/config", headers=ah, json={"admin_users": "cleber.teste, outro.admin"})
+        assert prom.status_code == 200
+        assert prom.json()["promoted_admins"] >= 1
+        all_u = client.get("/api/users", headers=ah).json()["users"]
+        cleber_row = next(u for u in all_u if u["username"] == "cleber.teste")
+        assert cleber_row["role"] == "admin"
+
+        # Exclusão de usuário funciona e impede auto-exclusão
+        assert client.delete(f"/api/users/{cleber_row['id']}", headers=ah).status_code == 200
 
         logs_r = client.get("/api/logs?limit=50", headers=ah)
         assert logs_r.status_code == 200
