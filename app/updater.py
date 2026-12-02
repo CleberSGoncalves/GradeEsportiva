@@ -10,6 +10,7 @@ da rede interna (local ou remoto), com ou sem Git instalado:
      que a resposta HTTP 200 chegue ao navegador remoto antes do restart!
 """
 import os
+import re
 import sys
 import json
 import time
@@ -171,10 +172,17 @@ def _save_local_version(commit_sha: str, version: Optional[str] = None) -> None:
         logger.warning(f"Não foi possível atualizar version.json: {exc}")
 
 
-def _fetch_remote_version_tag(headers: Dict[str, str]) -> str:
-    # 1. Tenta raw.githubusercontent.com (não consome cota da API do GitHub!)
+def _ver_tuple(ver: str) -> tuple:
+    nums = [int(p) for p in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _fetch_remote_version_tag(headers: Dict[str, str], ref: Optional[str] = None) -> str:
+    # 1. Tenta raw.githubusercontent.com usando o commit SHA (sem cache CDN de branch e sem consumir cota API)
+    target_ref = ref or GITHUB_BRANCH
+    raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{target_ref}/version.json"
     try:
-        r_raw = _http_get_resilient(GITHUB_RAW_VERSION_URL, headers={"User-Agent": "GradeEsportiva-Updater"}, timeout=8)
+        r_raw = _http_get_resilient(raw_url, headers={"User-Agent": "GradeEsportiva-Updater"}, timeout=8)
         if r_raw.status_code == 200:
             v = str(r_raw.json().get("version") or "").strip()
             if v:
@@ -204,17 +212,23 @@ def check_for_updates() -> Dict[str, Any]:
         resp = _http_get_resilient(GITHUB_COMMIT_API, headers=headers, timeout=12)
         if resp.status_code == 200:
             data = resp.json()
-            remote_sha = str(data.get("sha", ""))[:7]
+            full_sha = str(data.get("sha", ""))
+            remote_sha = full_sha[:7]
             cinfo = data.get("commit", {})
             message = str(cinfo.get("message", "")).strip().split("\n")[0]
             date_str = str((cinfo.get("author") or {}).get("date", ""))
             author = str((cinfo.get("author") or {}).get("name", ""))
-            remote_ver = _fetch_remote_version_tag(headers) or local_info["version_display"]
+            remote_ver = _fetch_remote_version_tag(headers, ref=full_sha or GITHUB_BRANCH) or local_info["version_display"]
 
-            has_update = bool(
-                (remote_sha and local_sha and local_sha != "local" and remote_sha.lower() != local_sha.lower())
-                or (remote_ver and remote_ver != local_info["version_display"])
-            )
+            same_commit = bool(remote_sha and local_sha and local_sha != "local" and remote_sha.lower() == local_sha.lower())
+            if same_commit:
+                has_update = False
+                remote_ver = local_info["version_display"]
+            else:
+                has_update = bool(
+                    (remote_sha and local_sha and local_sha != "local" and remote_sha.lower() != local_sha.lower())
+                    or (_ver_tuple(remote_ver) > _ver_tuple(local_info["version_display"]))
+                )
 
             return {
                 "success": True,
@@ -237,7 +251,7 @@ def check_for_updates() -> Dict[str, Any]:
     # Fallback: checa pelo menos raw version.json se API atingiu rate limit
     raw_ver = _fetch_remote_version_tag(headers)
     if raw_ver:
-        has_upd = raw_ver != local_info["version_display"]
+        has_upd = _ver_tuple(raw_ver) > _ver_tuple(local_info["version_display"])
         return {
             "success": True,
             "status": "success",
