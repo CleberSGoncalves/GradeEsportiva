@@ -1,8 +1,8 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "app_name": "GradeEsportiva - Central de Grade Esportiva",
-  "release_date": "2026-12-01",
+  "release_date": "2026-12-02",
   "port": 8095,
   "commit_sha": "auto",
-  "description": "Filtro anti-debates/programas no YouTube, prioridade de modalidade (BAS Basquete vs FUT), filtro de emissoras oficiais do Brasil na ESPN NBA, normalização limpa de campeonatos/SporTV e botão 1-clique Higienizar Base."
+  "description": "Auto-update remoto confiável (espelho Monitor_Servicos com delayed restart + codeload), correção de travamento Excel em planilhas grandes + barra de progresso de exportação, tela padrão de API no Monitor Visual (sem 404 ESPN) e blindagem total contra entrevistas/debates."
 }

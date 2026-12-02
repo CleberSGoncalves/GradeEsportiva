@@ -183,3 +183,75 @@ def test_regression_screenshot_bugs_talkshows_prefix_us_rsns_and_comp_cleanup():
         "raw_title": "JOGO COMPLETO: BRASIL X MOÇAMBIQUE | COPA DO MUNDO SUB-17 2026 | 16 AVOS DE FINAL",
     })
     assert ev_sub17["CAMPEONATO"] == "FUT MUNDIAL SUB-17"
+
+
+def test_v122_interview_filter_tms_cleanup_and_ghost_rows_excel(tmp_path: Path):
+    import time
+
+    # 1. Entrevista / programa 'QUADRA ABERTA' do print do usuário DEVE ser bloqueado
+    bad_title = "RONALDO FENÔMENO NO QUADRA ABERTA! ISA PAGLIARI E LUCCA BOPP ENTREVISTAM O FENÔMENO"
+    assert is_editorial_or_non_match_title(bad_title, allow_individual=False) is True
+    assert normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "00:05",
+            "EMISSORA": "CazéTV",
+            "TIME CASA": bad_title,
+            "TIME VISITANTE": "",
+            "CAMPEONATO": f"FUT {bad_title}",
+            "raw_title": bad_title,
+        },
+        source_slug="youtube_official",
+    ) is None
+
+    # 2. TMS sem redundância "TÊNIS DE MESA" repetido após o prefixo
+    ev_tms = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "06:25",
+            "EMISSORA": "CazéTV",
+            "TIME CASA": "BRASIL",
+            "TIME VISITANTE": "FRANÇA",
+            "CAMPEONATO": "TÊNIS DE MESA COPA DO MUNDO POR EQUIPES MISTAS",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev_tms is not None
+    assert ev_tms["prefix_code"] == "TMS"
+    assert ev_tms["CAMPEONATO"] == "TMS COPA DO MUNDO POR EQUIPES MISTAS"
+
+    # 3. Excel com 20.000 linhas fantasma formatadas NÃO pode travar nem escrever na linha 20.001
+    wb_ghost = Workbook()
+    ws_ghost = wb_ghost.active
+    ws_ghost.append(CANONICAL_COLUMNS)
+    ws_ghost.append(["01/12/2026", "CazéTV", "06:25", "BRASIL", "FRANÇA", "TMS COPA DO MUNDO POR EQUIPES MISTAS"])
+    # Simula célula vazia formatada muito abaixo (como acontece quando usuário formata coluna inteira no Excel)
+    ws_ghost.cell(row=20000, column=1).font = Font(name="Calibri", size=11)
+    ghost_buf = io.BytesIO()
+    wb_ghost.save(ghost_buf)
+    ghost_bytes = ghost_buf.getvalue()
+
+    new_ev = normalize_event_record({
+        "DATA": "01/12/2026", "HORA": "09:30", "EMISSORA": "ge.globo",
+        "TIME CASA": "Austrália", "TIME VISITANTE": "Senegal", "CAMPEONATO": "FUT MUNDIAL SUB-17",
+    })
+    t0 = time.perf_counter()
+    out_bytes, stats = append_events_to_bytes(ghost_bytes, [new_ev])
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 3.0, f"Append em planilha com linhas fantasma demorou {elapsed:.2f}s!"
+    assert stats["appended"] == 1
+    assert stats["duplicates_skipped"] == 0
+
+    wb_res = load_workbook(io.BytesIO(out_bytes), read_only=True, data_only=True)
+    ws_res = wb_res.active
+    rows = [r for i, r in enumerate(ws_res.iter_rows(min_row=1, max_row=5, max_col=6, values_only=True), start=1)]
+    wb_res.close()
+    assert rows[2][3] == "Austrália", f"Novo evento deveria ser escrito na linha 3, obtido: {rows[2]}"
+    assert rows[2][4] == "Senegal"
+
+    # Validação de caminho mestre em arquivo com linhas fantasma também deve reportar apenas linhas reais
+    ghost_file = tmp_path / "Pasta1_ghost.xlsx"
+    ghost_file.write_bytes(ghost_bytes)
+    val = validate_master_excel_path(str(ghost_file))
+    assert val["success"] is True
+    assert val["existing_rows"] == 1

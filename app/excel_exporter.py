@@ -123,8 +123,13 @@ def _cell_to_time_str(val: Any) -> str:
 
 
 def _append_into_workbook(wb: Workbook, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Append ultrarrápido e imune a 'linhas fantasma' (planilhas Excel onde alguém formatou
+    a coluna inteira gerando ws.max_row = 1.048.576).
+    Usa iter_rows(values_only=True) parando após linhas vazias consecutivas e escreve
+    diretamente em last_data_row + 1 preservando formatação original.
+    """
     ws = wb.active
-    # Verifica cabeçalho na linha 1
     first_row = [str(ws.cell(row=1, column=c).value or "").strip().upper() for c in range(1, 7)]
     if not any(first_row):
         ws.append(CANONICAL_COLUMNS)
@@ -133,19 +138,29 @@ def _append_into_workbook(wb: Workbook, events: List[Dict[str, Any]]) -> Dict[st
         if first_row != expected:
             logger.warning(f"Cabeçalho da planilha difere levemente do padrão: encontrado={first_row}, esperado={expected}. Mantendo estrutura original.")
 
-    # Coleta chaves existentes para zero duplicações
+    # Varredura rápida das colunas A..F parando após 200 linhas vazias seguidas (evita travar em 1.048.576 linhas!)
     existing_keys = set()
     last_data_row = 1
-    for r in range(2, ws.max_row + 1):
-        d = _cell_to_date_str(ws.cell(row=r, column=1).value)
-        em = str(ws.cell(row=r, column=2).value or "").strip()
-        hr = _cell_to_time_str(ws.cell(row=r, column=3).value)
-        home = str(ws.cell(row=r, column=4).value or "").strip()
-        if any((d, em, hr, home)):
-            last_data_row = r
+    empty_streak = 0
+    row_idx = 1
+
+    for vals in ws.iter_rows(min_row=2, max_col=6, values_only=True):
+        row_idx += 1
+        d = _cell_to_date_str(vals[0] if len(vals) > 0 else "")
+        em = str(vals[1] or "").strip() if len(vals) > 1 else ""
+        hr = _cell_to_time_str(vals[2] if len(vals) > 2 else "")
+        home = str(vals[3] or "").strip() if len(vals) > 3 else ""
+        if d or em or hr or home:
+            last_data_row = row_idx
+            empty_streak = 0
             existing_keys.add(compute_dedup_key(d, hr, home, em))
+        else:
+            empty_streak += 1
+            if empty_streak >= 200:
+                break
 
     template_style_row = last_data_row if last_data_row >= 2 else 0
+    write_row = last_data_row + 1
     appended = 0
     duplicates_skipped = 0
 
@@ -156,16 +171,17 @@ def _append_into_workbook(wb: Workbook, events: List[Dict[str, Any]]) -> Dict[st
             duplicates_skipped += 1
             continue
         existing_keys.add(dkey)
-        ws.append(row_vals)
-        new_row_idx = ws.max_row
+        for col_idx, val in enumerate(row_vals, start=1):
+            ws.cell(row=write_row, column=col_idx, value=val)
         if template_style_row:
-            _copy_row_style(ws, template_style_row, new_row_idx, max_col=6)
+            _copy_row_style(ws, template_style_row, write_row, max_col=6)
+        write_row += 1
         appended += 1
 
     return {
         "appended": appended,
         "duplicates_skipped": duplicates_skipped,
-        "total_rows_after": max(0, ws.max_row - 1),
+        "total_rows_after": max(0, write_row - 2),
         "sheet_name": ws.title,
     }
 
@@ -221,88 +237,106 @@ def import_events_from_excel_bytes(xlsx_bytes: bytes, actor: str = "import") -> 
     from app.database import get_conn, record_event_audit
     from app.normalizer import normalize_event_record
 
-    wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+    wb = load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
     ws = wb.active
+    sheet_name = ws.title
 
-    # Detecta índices das 6 colunas pelo cabeçalho ou usa padrão A..F (0..5)
-    col_map = {"DATA": 0, "EMISSORA": 1, "HORA": 2, "TIME CASA": 3, "TIME VISITANTE": 4, "CAMPEONATO": 5}
-    first_vals = [str(ws.cell(row=1, column=c).value or "").strip().upper() for c in range(1, min(ws.max_column, 12) + 1)]
-    has_header = any(h in first_vals for h in ("DATA", "EMISSORA", "TIME CASA", "CAMPEONATO"))
-    if has_header:
-        for idx, h in enumerate(first_vals):
-            if "DATA" in h:
-                col_map["DATA"] = idx
-            elif "EMISSORA" in h or "CANAL" in h:
-                col_map["EMISSORA"] = idx
-            elif "HORA" in h:
-                col_map["HORA"] = idx
-            elif "CASA" in h or "MANDANTE" in h:
-                col_map["TIME CASA"] = idx
-            elif "VISITANTE" in h:
-                col_map["TIME VISITANTE"] = idx
-            elif "CAMPEONATO" in h or "COMPET" in h:
-                col_map["CAMPEONATO"] = idx
+    try:
+        # Detecta índices das 6 colunas pelo cabeçalho ou usa padrão A..F (0..5)
+        col_map = {"DATA": 0, "EMISSORA": 1, "HORA": 2, "TIME CASA": 3, "TIME VISITANTE": 4, "CAMPEONATO": 5}
+        rows_iter = ws.iter_rows(min_row=1, max_col=12, values_only=True)
+        first_raw = next(rows_iter, None)
+        if first_raw is None:
+            return {"imported": 0, "duplicates_skipped": 0, "invalid_rows": 0, "total_rows_read": 0, "sheet_name": sheet_name}
 
-    start_row = 2 if has_header else 1
-    imported = 0
-    duplicates_skipped = 0
-    invalid_rows = 0
-    total_read = 0
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        first_vals = [str(v or "").strip().upper() for v in first_raw]
+        has_header = any(h in first_vals for h in ("DATA", "EMISSORA", "TIME CASA", "CAMPEONATO"))
+        if has_header:
+            for idx, h in enumerate(first_vals):
+                if "DATA" in h:
+                    col_map["DATA"] = idx
+                elif "EMISSORA" in h or "CANAL" in h:
+                    col_map["EMISSORA"] = idx
+                elif "HORA" in h:
+                    col_map["HORA"] = idx
+                elif "CASA" in h or "MANDANTE" in h:
+                    col_map["TIME CASA"] = idx
+                elif "VISITANTE" in h:
+                    col_map["TIME VISITANTE"] = idx
+                elif "CAMPEONATO" in h or "COMPET" in h:
+                    col_map["CAMPEONATO"] = idx
 
-    with get_conn() as conn:
-        for r in range(start_row, ws.max_row + 1):
-            row_vals = [ws.cell(row=r, column=c).value for c in range(1, max(col_map.values()) + 2)]
-            if not any(v is not None and str(v).strip() != "" for v in row_vals):
-                continue
-            total_read += 1
+        imported = 0
+        duplicates_skipped = 0
+        invalid_rows = 0
+        total_read = 0
+        empty_streak = 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            raw_date = _cell_to_date_str(row_vals[col_map["DATA"]]) if col_map["DATA"] < len(row_vals) else ""
-            raw_bc = str(row_vals[col_map["EMISSORA"]] or "").strip() if col_map["EMISSORA"] < len(row_vals) else ""
-            raw_time = _cell_to_time_str(row_vals[col_map["HORA"]]) if col_map["HORA"] < len(row_vals) else ""
-            raw_home = str(row_vals[col_map["TIME CASA"]] or "").strip() if col_map["TIME CASA"] < len(row_vals) else ""
-            raw_away = str(row_vals[col_map["TIME VISITANTE"]] or "").strip() if col_map["TIME VISITANTE"] < len(row_vals) else ""
-            raw_comp = str(row_vals[col_map["CAMPEONATO"]] or "").strip() if col_map["CAMPEONATO"] < len(row_vals) else ""
+        def _row_stream():
+            if not has_header:
+                yield first_raw
+            for rvals in rows_iter:
+                yield rvals
 
-            norm = normalize_event_record(
-                {
-                    "DATA": raw_date,
-                    "EMISSORA": raw_bc,
-                    "HORA": raw_time,
-                    "TIME CASA": raw_home,
-                    "TIME VISITANTE": raw_away,
-                    "CAMPEONATO": raw_comp,
-                },
-                source_slug="excel_import",
-                source_name="Importação Excel",
+        with get_conn() as conn:
+            for row_vals in _row_stream():
+                if not any(v is not None and str(v).strip() != "" for v in row_vals):
+                    empty_streak += 1
+                    if empty_streak >= 200:
+                        break
+                    continue
+                empty_streak = 0
+                total_read += 1
+
+                raw_date = _cell_to_date_str(row_vals[col_map["DATA"]]) if col_map["DATA"] < len(row_vals) else ""
+                raw_bc = str(row_vals[col_map["EMISSORA"]] or "").strip() if col_map["EMISSORA"] < len(row_vals) else ""
+                raw_time = _cell_to_time_str(row_vals[col_map["HORA"]]) if col_map["HORA"] < len(row_vals) else ""
+                raw_home = str(row_vals[col_map["TIME CASA"]] or "").strip() if col_map["TIME CASA"] < len(row_vals) else ""
+                raw_away = str(row_vals[col_map["TIME VISITANTE"]] or "").strip() if col_map["TIME VISITANTE"] < len(row_vals) else ""
+                raw_comp = str(row_vals[col_map["CAMPEONATO"]] or "").strip() if col_map["CAMPEONATO"] < len(row_vals) else ""
+
+                norm = normalize_event_record(
+                    {
+                        "DATA": raw_date,
+                        "EMISSORA": raw_bc,
+                        "HORA": raw_time,
+                        "TIME CASA": raw_home,
+                        "TIME VISITANTE": raw_away,
+                        "CAMPEONATO": raw_comp,
+                    },
+                    source_slug="excel_import",
+                    source_name="Importação Excel",
+                )
+                if not norm:
+                    invalid_rows += 1
+                    continue
+
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO events
+                       (event_date, event_date_iso, broadcaster, event_time, home_team, away_team,
+                        championship, prefix_code, source_slug, source_name, source_url, raw_title,
+                        dedup_key, confirmed_sources, confirmed_count, is_reviewed, is_manual,
+                        created_at, updated_at, updated_by)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'excel_import', 'Importação Excel', '', ?, ?, '["Importação Excel"]', 1, 1, 0, ?, ?, ?)""",
+                    (
+                        norm["event_date"], norm["event_date_iso"], norm["broadcaster"], norm["event_time"],
+                        norm["home_team"], norm["away_team"], norm["championship"], norm["prefix_code"],
+                        norm["raw_title"], norm["dedup_key"], now, now, actor,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    imported += 1
+                else:
+                    duplicates_skipped += 1
+
+            record_event_audit(
+                conn, None, "import_excel", actor,
+                f"Importação histórica Excel: +{imported} importados, {duplicates_skipped} duplicatas ignoradas, {invalid_rows} inválidos.",
+                {}, {"imported": imported, "duplicates_skipped": duplicates_skipped, "invalid_rows": invalid_rows},
             )
-            if not norm:
-                invalid_rows += 1
-                continue
-
-            cur = conn.execute(
-                """INSERT OR IGNORE INTO events
-                   (event_date, event_date_iso, broadcaster, event_time, home_team, away_team,
-                    championship, prefix_code, source_slug, source_name, source_url, raw_title,
-                    dedup_key, confirmed_sources, confirmed_count, is_reviewed, is_manual,
-                    created_at, updated_at, updated_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'excel_import', 'Importação Excel', '', ?, ?, '["Importação Excel"]', 1, 1, 0, ?, ?, ?)""",
-                (
-                    norm["event_date"], norm["event_date_iso"], norm["broadcaster"], norm["event_time"],
-                    norm["home_team"], norm["away_team"], norm["championship"], norm["prefix_code"],
-                    norm["raw_title"], norm["dedup_key"], now, now, actor,
-                ),
-            )
-            if cur.rowcount > 0:
-                imported += 1
-            else:
-                duplicates_skipped += 1
-
-        record_event_audit(
-            conn, None, "import_excel", actor,
-            f"Importação histórica Excel: +{imported} importados, {duplicates_skipped} duplicatas ignoradas, {invalid_rows} inválidos.",
-            {}, {"imported": imported, "duplicates_skipped": duplicates_skipped, "invalid_rows": invalid_rows},
-        )
+    finally:
+        wb.close()
 
     logger.info(f"Importação Excel por {actor}: +{imported} novos, {duplicates_skipped} duplicatas, {invalid_rows} inválidos.")
     return {
@@ -310,21 +344,36 @@ def import_events_from_excel_bytes(xlsx_bytes: bytes, actor: str = "import") -> 
         "duplicates_skipped": duplicates_skipped,
         "invalid_rows": invalid_rows,
         "total_rows_read": total_read,
-        "sheet_name": ws.title,
+        "sheet_name": sheet_name,
     }
 
 
 def validate_master_excel_path(file_path: str) -> Dict[str, Any]:
-    """Testa acesso de leitura/escrita e estrutura das 6 colunas em um arquivo Pasta1.xlsx."""
+    """Testa acesso de leitura/escrita e estrutura das 6 colunas em um arquivo Pasta1.xlsx (modo streaming rápido)."""
     if not file_path or not file_path.strip():
         return {"success": False, "error": "Informe o caminho completo do arquivo .xlsx (ex: C:\\Planilhas\\Pasta1.xlsx)."}
     target = Path(file_path.strip())
     try:
         if target.exists():
-            wb = load_workbook(str(target))
-            ws = wb.active
-            headers = [str(ws.cell(row=1, column=c).value or "").strip() for c in range(1, 7)]
-            rows_count = max(0, ws.max_row - 1)
+            wb = load_workbook(str(target), read_only=True, data_only=True)
+            try:
+                ws = wb.active
+                sheet_name = ws.title
+                rows_iter = ws.iter_rows(min_row=1, max_col=6, values_only=True)
+                first_row = next(rows_iter, None) or ()
+                headers = [str(first_row[i] or "").strip() if i < len(first_row) else "" for i in range(6)]
+                rows_count = 0
+                empty_streak = 0
+                for row_vals in rows_iter:
+                    if any(v is not None and str(v).strip() != "" for v in row_vals):
+                        rows_count += 1
+                        empty_streak = 0
+                    else:
+                        empty_streak += 1
+                        if empty_streak >= 200:
+                            break
+            finally:
+                wb.close()
             # Testa permissão de escrita na pasta sem alterar o arquivo
             probe = target.parent / ".grade_write_probe.tmp"
             probe.write_text("ok", encoding="utf-8")
@@ -332,10 +381,10 @@ def validate_master_excel_path(file_path: str) -> Dict[str, Any]:
             return {
                 "success": True,
                 "exists": True,
-                "sheet_name": ws.title,
+                "sheet_name": sheet_name,
                 "headers": headers,
                 "existing_rows": rows_count,
-                "message": f"Arquivo validado com sucesso! Aba '{ws.title}' com {rows_count} registros existentes e escrita liberada.",
+                "message": f"Arquivo validado com sucesso! Aba '{sheet_name}' com {rows_count} registros existentes e escrita liberada.",
             }
         else:
             if not target.parent.exists():

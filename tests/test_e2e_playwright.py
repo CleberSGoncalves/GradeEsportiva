@@ -163,6 +163,7 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.wait_for_selector("#collectTargetDateEnd", timeout=4000)
             page.check("#chkShowLiveScreen")
             page.wait_for_selector("#liveBrowserPanel:not(.hidden)", timeout=4000)
+            assert page.locator("#liveApiCard").count() == 1
             page.locator("#modalCollect button:has-text('Fechar')").click()
 
             # 4. Aba 2: Fontes & Site Learner Studio (Radar 10h + Templates 1-Clique + aprendizado real)
@@ -212,13 +213,16 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.locator("#ldapSearchResults button:has-text('Tornar Admin')").first.click()
             page.wait_for_selector("#usersBody >> text=cleber.e2e", timeout=6000)
 
-            # 7. Exportação real de arquivo Excel .xlsx
+            # 7. Exportação real de arquivo Excel .xlsx com Progress Bar visível
             page.click("button[data-tab='dashboard']")
             page.click("#btnOpenExportModal")
+            assert page.locator("#exportProgressBox").count() == 1
             with page.expect_download(timeout=8000) as dl_info:
                 page.click("#btnDownloadNewExcel")
             dl = dl_info.value
             assert dl.suggested_filename.endswith(".xlsx")
+            page.wait_for_selector("#exportProgressBox:not(.hidden)", timeout=4000)
+            assert "100%" in page.locator("#exportProgressPct").inner_text()
 
             browser.close()
     finally:

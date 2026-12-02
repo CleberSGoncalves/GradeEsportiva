@@ -1,26 +1,28 @@
 # app/updater.py
 r"""
 Módulo de Atualização Automática via GitHub — Central de Grade Esportiva (GradeEsportiva).
-Inspirado no Monitor_Servicos:
-  - Verifica novos commits/versões em CleberSGoncalves/GradeEsportiva (branch main)
-  - Aplica atualização via 'git fetch/reset' ou fallback universal via GitHub Zipball
-    (funciona mesmo sem Git instalado no servidor)
-  - Preserva 100% do banco SQLite (grade_esportiva.db), secrets.json, ldap_config.json,
-    fontes aprendidas, logs e PIDs
-  - Dispara reinício assíncrono do serviço Windows (porta 8095)
+Espelhado no mecanismo 100% testado do Monitor_Servicos para funcionar de QUALQUER computador
+da rede interna (local ou remoto), com ou sem Git instalado:
+  1. Tenta git fetch/reset se .git existir;
+  2. Fallback universal via Zipball (GitHub API + codeload.github.com sem limite de API);
+  3. Preserva 100% dos dados locais (app/data, app/logs, grade_esportiva.db, secrets.json, ldap_config.json);
+  4. Agenda reinício do serviço Windows com atraso de 2.5s em thread separada para garantir
+     que a resposta HTTP 200 chegue ao navegador remoto antes do restart!
 """
 import os
 import sys
 import json
+import time
 import base64
 import shutil
 import zipfile
-import ssl
-import urllib.request
+import threading
 import subprocess
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Optional
+
+import requests
 
 from app.config import PROJECT_ROOT, APP_VERSION, DATA_DIR
 from app.database import get_secret, set_secret, mask_secret
@@ -35,7 +37,9 @@ GITHUB_REPO = os.environ.get("GRADE_GITHUB_REPO", "CleberSGoncalves/GradeEsporti
 GITHUB_BRANCH = os.environ.get("GRADE_GITHUB_BRANCH", "main")
 GITHUB_COMMIT_API = f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
 GITHUB_VERSION_API = f"https://api.github.com/repos/{GITHUB_REPO}/contents/version.json?ref={GITHUB_BRANCH}"
-GITHUB_ZIPBALL_URL = f"https://api.github.com/repos/{GITHUB_REPO}/zipball/{GITHUB_BRANCH}"
+GITHUB_RAW_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/version.json"
+GITHUB_ZIPBALL_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/zipball/{GITHUB_BRANCH}"
+GITHUB_CODELOAD_ZIP_URL = f"https://codeload.github.com/{GITHUB_REPO}/zip/refs/heads/{GITHUB_BRANCH}"
 
 SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
@@ -56,15 +60,6 @@ PROTECTED_PARTS = {
 }
 
 
-def _ssl_context() -> ssl.SSLContext:
-    try:
-        import certifi
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        ctx = ssl.create_default_context()
-        return ctx
-
-
 def get_github_token() -> str:
     tok = get_secret("github_token", env_var="GITHUB_TOKEN")
     if tok:
@@ -76,7 +71,6 @@ def get_github_token() -> str:
                 return t
         except Exception:
             pass
-    # Fallback não-invasivo na mesma máquina do Monitor_Servicos
     sibling_tok = PROJECT_ROOT.parent / "Monitor_Servicos" / "github_token.txt"
     if sibling_tok.is_file():
         try:
@@ -98,13 +92,22 @@ def get_github_token_masked() -> str:
 
 def _auth_headers() -> Dict[str, str]:
     headers = {
-        "User-Agent": "GradeEsportiva-Updater/1.0",
+        "User-Agent": "GradeEsportiva-Updater/1.2",
         "Accept": "application/vnd.github.v3+json",
     }
     tok = get_github_token()
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     return headers
+
+
+def _http_get_resilient(url: str, headers: Dict[str, str], timeout: int = 15, stream: bool = False) -> requests.Response:
+    """Faz GET HTTPS resiliente a proxies corporativos Windows."""
+    try:
+        return requests.get(url, headers=headers, timeout=timeout, stream=stream)
+    except requests.exceptions.SSLError:
+        logger.warning(f"SSL corporativo detectado em {url}; tentando fallback sem verificação estrita.")
+        return requests.get(url, headers=headers, timeout=timeout, stream=stream, verify=False)
 
 
 def get_local_version_info() -> Dict[str, Any]:
@@ -168,18 +171,25 @@ def _save_local_version(commit_sha: str, version: Optional[str] = None) -> None:
         logger.warning(f"Não foi possível atualizar version.json: {exc}")
 
 
-def _fetch_remote_version_tag(headers: Dict[str, str], ctx: ssl.SSLContext) -> str:
+def _fetch_remote_version_tag(headers: Dict[str, str]) -> str:
+    # 1. Tenta raw.githubusercontent.com (não consome cota da API do GitHub!)
     try:
-        req = urllib.request.Request(GITHUB_VERSION_API, headers=headers)
-        with urllib.request.urlopen(req, context=ctx, timeout=8) as resp:
-            if resp.status == 200:
-                payload = json.loads(resp.read().decode("utf-8"))
-                raw_b64 = payload.get("content", "")
-                if raw_b64:
-                    vdata = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
-                    v = str(vdata.get("version") or "").strip()
-                    if v:
-                        return v if v.startswith("v") else f"v{v}"
+        r_raw = _http_get_resilient(GITHUB_RAW_VERSION_URL, headers={"User-Agent": "GradeEsportiva-Updater"}, timeout=8)
+        if r_raw.status_code == 200:
+            v = str(r_raw.json().get("version") or "").strip()
+            if v:
+                return v if v.startswith("v") else f"v{v}"
+    except Exception:
+        pass
+    # 2. Fallback via GitHub Contents API
+    try:
+        resp = _http_get_resilient(GITHUB_VERSION_API, headers=headers, timeout=8)
+        if resp.status_code == 200:
+            raw_b64 = resp.json().get("content", "")
+            if raw_b64:
+                v = str(json.loads(base64.b64decode(raw_b64).decode("utf-8")).get("version") or "").strip()
+                if v:
+                    return v if v.startswith("v") else f"v{v}"
     except Exception:
         pass
     return ""
@@ -189,47 +199,60 @@ def check_for_updates() -> Dict[str, Any]:
     local_info = get_local_version_info()
     local_sha = local_info.get("commit_sha", "local")
     headers = _auth_headers()
-    ctx = _ssl_context()
 
     try:
-        req = urllib.request.Request(GITHUB_COMMIT_API, headers=headers)
-        with urllib.request.urlopen(req, context=ctx, timeout=12) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                remote_sha = str(data.get("sha", ""))[:7]
-                cinfo = data.get("commit", {})
-                message = str(cinfo.get("message", "")).strip().split("\n")[0]
-                date_str = str((cinfo.get("author") or {}).get("date", ""))
-                author = str((cinfo.get("author") or {}).get("name", ""))
-                remote_ver = _fetch_remote_version_tag(headers, ctx) or local_info["version_display"]
+        resp = _http_get_resilient(GITHUB_COMMIT_API, headers=headers, timeout=12)
+        if resp.status_code == 200:
+            data = resp.json()
+            remote_sha = str(data.get("sha", ""))[:7]
+            cinfo = data.get("commit", {})
+            message = str(cinfo.get("message", "")).strip().split("\n")[0]
+            date_str = str((cinfo.get("author") or {}).get("date", ""))
+            author = str((cinfo.get("author") or {}).get("name", ""))
+            remote_ver = _fetch_remote_version_tag(headers) or local_info["version_display"]
 
-                has_update = bool(
-                    remote_sha
-                    and local_sha
-                    and local_sha != "local"
-                    and remote_sha.lower() != local_sha.lower()
-                ) or (
-                    remote_ver
-                    and remote_ver != local_info["version_display"]
-                )
+            has_update = bool(
+                (remote_sha and local_sha and local_sha != "local" and remote_sha.lower() != local_sha.lower())
+                or (remote_ver and remote_ver != local_info["version_display"])
+            )
 
-                return {
-                    "success": True,
-                    "status": "success",
-                    "has_update": has_update,
-                    "offline_mode": False,
-                    "repo": GITHUB_REPO,
-                    "branch": GITHUB_BRANCH,
-                    "current_version": local_info["version_display"],
-                    "remote_version": remote_ver,
-                    "local_commit": local_sha,
-                    "remote_commit": remote_sha,
-                    "commit_message": message,
-                    "commit_date": date_str,
-                    "commit_author": author,
-                }
+            return {
+                "success": True,
+                "status": "success",
+                "has_update": has_update,
+                "offline_mode": False,
+                "repo": GITHUB_REPO,
+                "branch": GITHUB_BRANCH,
+                "current_version": local_info["version_display"],
+                "remote_version": remote_ver,
+                "local_commit": local_sha,
+                "remote_commit": remote_sha,
+                "commit_message": message,
+                "commit_date": date_str,
+                "commit_author": author,
+            }
     except Exception as exc:
         logger.info(f"Verificação GitHub indisponível (modo local/offline): {exc}")
+
+    # Fallback: checa pelo menos raw version.json se API atingiu rate limit
+    raw_ver = _fetch_remote_version_tag(headers)
+    if raw_ver:
+        has_upd = raw_ver != local_info["version_display"]
+        return {
+            "success": True,
+            "status": "success",
+            "has_update": has_upd,
+            "offline_mode": False,
+            "repo": GITHUB_REPO,
+            "branch": GITHUB_BRANCH,
+            "current_version": local_info["version_display"],
+            "remote_version": raw_ver,
+            "local_commit": local_sha,
+            "remote_commit": "main",
+            "commit_message": f"Versão {raw_ver} disponível no GitHub.",
+            "commit_date": "",
+            "commit_author": "",
+        }
 
     return {
         "success": True,
@@ -252,21 +275,22 @@ def check_for_updates() -> Dict[str, Any]:
 def apply_update() -> Dict[str, Any]:
     """
     Aplica atualização do GitHub preservando banco SQLite, segredos, LDAP e logs.
-    Tenta primeiro via Git; caso contrário baixa e extrai o Zipball do GitHub.
+    Ordem de resiliência:
+      1. Git fetch + reset --hard (se .git existir e git responder)
+      2. Download Zipball via codeload.github.com (sem rate limit) ou API zipball
     """
     logger.info(f"Iniciando aplicação de atualização a partir de {GITHUB_REPO} ({GITHUB_BRANCH})...")
     git_bin = shutil.which("git")
     git_env = os.environ.copy()
     git_env["GIT_TERMINAL_PROMPT"] = "0"
 
-    # 1. Tentativa via Git (preserva automaticamente tudo no .gitignore: app/data, app/logs, secrets.json)
+    # 1. Tentativa via Git se .git existir
     if git_bin and (PROJECT_ROOT / ".git").exists():
         try:
             tok = get_github_token()
-            remote_url = f"https://x-access-token:{tok}@github.com/{GITHUB_REPO}.git" if tok else "origin"
-            fetch_cmd = ["git", "fetch", remote_url, GITHUB_BRANCH]
+            remote_url = f"https://x-access-token:{tok}@github.com/{GITHUB_REPO}.git" if tok else f"https://github.com/{GITHUB_REPO}.git"
             fetch_res = subprocess.run(
-                fetch_cmd,
+                ["git", "fetch", remote_url, GITHUB_BRANCH],
                 cwd=str(PROJECT_ROOT),
                 capture_output=True,
                 text=True,
@@ -308,13 +332,28 @@ def apply_update() -> Dict[str, Any]:
         except Exception as git_err:
             logger.warning(f"Atualização via Git falhou ({git_err}); usando fallback Zipball GitHub...")
 
-    # 2. Fallback Universal via Zipball (sem dependência de Git na máquina servidor)
+    # 2. Fallback Universal via Zipball (funciona sem Git e sem Token em repo público!)
     temp_zip = PROJECT_ROOT / "temp_update.zip"
     temp_extract = PROJECT_ROOT / "temp_update_extracted"
     try:
-        req = urllib.request.Request(GITHUB_ZIPBALL_URL, headers=_auth_headers())
-        with urllib.request.urlopen(req, context=_ssl_context(), timeout=35) as resp, open(temp_zip, "wb") as out_f:
-            shutil.copyfileobj(resp, out_f)
+        downloaded = False
+        last_err = ""
+        for zip_url in (GITHUB_CODELOAD_ZIP_URL, GITHUB_ZIPBALL_API_URL):
+            try:
+                resp = _http_get_resilient(zip_url, headers=_auth_headers(), timeout=45, stream=True)
+                if resp.status_code == 200:
+                    with open(temp_zip, "wb") as out_f:
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if chunk:
+                                out_f.write(chunk)
+                    downloaded = True
+                    break
+                last_err = f"HTTP {resp.status_code} em {zip_url}"
+            except Exception as dl_err:
+                last_err = str(dl_err)
+
+        if not downloaded or not temp_zip.exists():
+            return {"success": False, "status": "error", "error": f"Falha ao baixar pacote do GitHub: {last_err}"}
 
         if temp_extract.exists():
             shutil.rmtree(temp_extract, ignore_errors=True)
@@ -347,18 +386,18 @@ def apply_update() -> Dict[str, Any]:
 
         chk = check_for_updates()
         remote_sha = chk.get("remote_commit", "updated")
-        remote_ver = chk.get("remote_version", "")
-        _save_local_version(remote_sha, remote_ver or None)
+        remote_ver = chk.get("remote_version", "") or get_local_version_info()["version_display"]
+        _save_local_version(remote_sha, remote_ver)
 
-        logger.info(f"Atualização aplicada via Zipball ({updated_files} arquivos, commit {remote_sha}).")
+        logger.info(f"Atualização aplicada via Zipball ({updated_files} arquivos, {remote_ver} / {remote_sha}).")
         return {
             "success": True,
             "status": "success",
             "method": "zipball",
-            "version": remote_ver or get_local_version_info()["version_display"],
+            "version": remote_ver,
             "commit_sha": remote_sha,
             "updated_files": updated_files,
-            "message": f"Atualização aplicada com sucesso ({updated_files} arquivos, commit {remote_sha})!",
+            "message": f"Atualização aplicada com sucesso para {remote_ver} ({updated_files} arquivos, commit {remote_sha})!",
         }
     except Exception as exc:
         temp_zip.unlink(missing_ok=True)
@@ -386,3 +425,15 @@ def trigger_service_restart_async() -> None:
         close_fds=True,
     )
     logger.info("Reinicialização assíncrona do serviço GradeEsportiva disparada.")
+
+
+def schedule_delayed_restart(delay_sec: float = 2.5) -> None:
+    """Espelho exato do Monitor_Servicos: aguarda 2.5s para a resposta HTTP chegar ao cliente antes de reiniciar."""
+    def _runner():
+        time.sleep(delay_sec)
+        try:
+            trigger_service_restart_async()
+        except Exception as exc:
+            logger.error(f"Erro ao disparar reinício assíncrono: {exc}")
+
+    threading.Thread(target=_runner, daemon=True).start()

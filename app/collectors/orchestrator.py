@@ -19,6 +19,7 @@ from app.config import TIMEZONE_NAME
 from app.database import get_conn, get_all_settings
 from app.normalizer import normalize_event_record, normalize_slug
 from app.excel_exporter import append_events_to_file
+from app.collectors.base import reset_live_browser_frame
 from app.collectors.youtube_collector import collect_youtube_events
 from app.collectors.cbf_collector import collect_cbf_events
 from app.collectors.epg_collector import collect_globo_epg_events, collect_espn_epg_events
@@ -341,6 +342,7 @@ def run_collection_sync(
             "per_source": [],
         }
 
+    reset_live_browser_frame(f"Iniciando coleta oficial para {date_label}...")
     logger.info(f"Job #{job_id} iniciado ({trigger_type} por {triggered_by}) — período: {date_label} ({len(dates)} dia(s), {len(sources)} fontes).")
 
     total_found = 0

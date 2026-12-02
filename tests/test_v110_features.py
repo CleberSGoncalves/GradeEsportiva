@@ -199,3 +199,40 @@ def test_import_excel_inline_bulk_audit_templates_self_heal():
             assert bas_row["broadcaster"] == "SporTV"
             assert bas_row["prefix_code"] == "BAS"
             assert bas_row["championship"].startswith("BAS ")
+
+
+def test_v122_live_api_telemetry_and_update_alias():
+    from app.collectors.base import update_live_api_frame, reset_live_browser_frame
+
+    with TestClient(app) as client:
+        ah = _login_admin(client)
+
+        # 1. Modo API no Monitor Visual do Robô (sem exibir tela 404 do Playwright)
+        reset_live_browser_frame()
+        update_live_api_frame(
+            provider="ESPN / Disney+ API",
+            site_name="site.api.espn.com (NBA, Futebol)",
+            endpoint="https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
+            step="API ESPN respondeu HTTP 200 com 8 evento(s).",
+            http_status=200,
+            items_found=8,
+            samples=["Lakers x Celtics (22:00 — ESPN)", "Nuggets x Heat (21:00 — Disney+)"],
+        )
+        lf = client.get("/api/browser/live-frame", headers=ah)
+        assert lf.status_code == 200
+        frame = lf.json()
+        assert frame["mode"] == "api"
+        assert frame["provider"] == "ESPN / Disney+ API"
+        assert frame["http_status"] == 200
+        assert frame["items_found"] == 8
+        assert frame["screenshot_b64"] == ""
+        assert len(frame["samples"]) == 2
+
+        # 2. Alias /api/system/update (compatibilidade Monitor_Servicos) e header Cache-Control
+        idx = client.get("/")
+        assert idx.status_code == 200
+        assert "no-cache" in idx.headers.get("cache-control", "").lower()
+
+        # Sem login deve retornar 401 na rota alias /api/system/update
+        r_unauth = client.post("/api/system/update")
+        assert r_unauth.status_code == 401

@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 
 from app.config import TIMEZONE_NAME
 from app.database import get_all_settings
-from app.collectors.base import build_http_session, fetch_page_with_playwright
+from app.collectors.base import build_http_session, fetch_page_with_playwright, update_live_api_frame
 from app.log_manager import get_logger
 
 logger = get_logger("EPGCollector")
@@ -186,10 +186,20 @@ def collect_globo_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]]
 
     if not visual_mode:
         try:
+            update_live_api_frame(
+                "Globo Agenda Oficial (SSR JSON)", "ge.globo.com/agenda/", agenda_url,
+                f"Consultando agenda oficial Globo para {target_date_iso}...",
+            )
             sess = build_http_session(timeout_sec=timeout)
             resp = sess.get(agenda_url, timeout=min(timeout, 15))
             if resp.status_code == 200:
                 events = _parse_ge_agenda_html(resp.text, target_date_iso, agenda_url)
+                update_live_api_frame(
+                    "Globo Agenda Oficial (SSR JSON)", "ge.globo.com/agenda/", agenda_url,
+                    f"Agenda Globo processada: {len(events)} evento(s) encontrado(s)",
+                    http_status=200, items_found=len(events),
+                    samples=[f"{e['HORA']} • {e['TIME CASA']} x {e['TIME VISITANTE']} ({e['EMISSORA']})" for e in events[:5]],
+                )
         except Exception as exc:
             logger.warning(f"Globo Agenda HTTP direto falhou ({exc}); acionando Playwright...")
 
@@ -221,19 +231,19 @@ def collect_espn_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]],
     """Coleta grade esportiva oficial ESPN / Disney+ via JSON APIs oficiais da ESPN."""
     settings = get_all_settings()
     timeout = int(settings.get("request_timeout_sec", 30))
-    visual_mode = not bool(settings.get("headless_mode", True))
     sess = build_http_session(timeout_sec=timeout)
 
     date_compact = target_date_iso.replace("-", "")
     events: List[Dict[str, Any]] = []
     warnings: List[str] = []
 
-    if visual_mode:
-        # Em modo visual, mostra rapidamente a página de programação ESPN no Monitor Visual do Robô
-        try:
-            fetch_page_with_playwright("https://www.espn.com.br/programacao", capture_screenshot=True, wait_ms=1500)
-        except Exception:
-            pass
+    update_live_api_frame(
+        "ESPN Brasil — API JSON Oficial",
+        "espn.com.br (site.api.espn.com)",
+        "https://site.api.espn.com/apis/site/v2/sports/...",
+        f"Consultando {len(ESPN_SCOREBOARD_FEEDS)} ligas oficiais ESPN para {target_date_iso}...",
+        http_status=200, items_found=0, samples=[],
+    )
 
     for comp_name, base_url in ESPN_SCOREBOARD_FEEDS:
         try:
@@ -296,11 +306,29 @@ def collect_espn_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]],
                         "TIME VISITANTE": away_team,
                         "CAMPEONATO": comp_name,
                         "raw_title": ev.get("name", ""),
-                        "source_url": ev_link or "https://www.espn.com.br/programacao",
+                        "source_url": ev_link or "https://www.espn.com.br/",
                     })
+            if events:
+                update_live_api_frame(
+                    "ESPN Brasil — API JSON Oficial",
+                    f"ESPN Oficial • {comp_name}",
+                    base_url,
+                    f"Liga {comp_name} consultada • {len(events)} evento(s) coletado(s)",
+                    http_status=200, items_found=len(events),
+                    samples=[f"{e['HORA']} • {e['TIME CASA']} x {e['TIME VISITANTE']} ({e['EMISSORA']})" for e in events[-5:]],
+                )
         except Exception as exc:
             logger.warning(f"ESPN feed [{comp_name}] erro: {exc}")
 
+    update_live_api_frame(
+        "ESPN Brasil — API JSON Oficial",
+        "espn.com.br (site.api.espn.com)",
+        "https://site.api.espn.com/apis/site/v2/sports/",
+        f"Coleta ESPN concluída: {len(events)} evento(s) encontrado(s)",
+        http_status=200, items_found=len(events),
+        samples=[f"{e['HORA']} • {e['TIME CASA']} x {e['TIME VISITANTE']} ({e['EMISSORA']})" for e in events[:5]],
+        active=False,
+    )
     logger.info(f"ESPN / Disney+ EPG: {len(events)} eventos coletados para {target_date_iso}.")
     return events, warnings
 

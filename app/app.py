@@ -63,7 +63,7 @@ from app.scheduler_service import start_scheduler, stop_scheduler, reconfigure_s
 from app.log_manager import setup_logging, get_logger, read_logs, clear_logs
 from app.updater import (
     get_local_version_info, check_for_updates, apply_update,
-    trigger_service_restart_async, get_github_token, set_github_token, get_github_token_masked,
+    schedule_delayed_restart, get_github_token, set_github_token, get_github_token_masked,
 )
 
 BRT = ZoneInfo(TIMEZONE_NAME)
@@ -102,6 +102,8 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    elif request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 
@@ -283,14 +285,17 @@ def api_system_check_update(user: Dict[str, Any] = Depends(get_current_user)):
 
 
 @app.post("/api/system/apply-update")
+@app.post("/api/system/update")
 def api_system_apply_update(user: Dict[str, Any] = Depends(require_admin)):
     res = apply_update()
     if not res.get("success"):
         raise HTTPException(status_code=500, detail=res.get("error", "Falha ao aplicar atualização."))
     logger.info(f"Atualização disparada via Dashboard por {user['username']}: {res.get('message')}")
     try:
-        trigger_service_restart_async()
+        # Espelho exato do Monitor_Servicos: atraso de 2.5s para o HTTP 200 chegar ao navegador remoto antes do restart
+        schedule_delayed_restart(2.5)
         res["restarting"] = True
+        res["message"] = (res.get("message") or "Atualização aplicada!") + " Reiniciando o serviço automaticamente..."
     except Exception as exc:
         logger.warning(f"Não foi possível agendar reinício automático: {exc}")
         res["restarting"] = False

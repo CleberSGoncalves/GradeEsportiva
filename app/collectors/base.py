@@ -26,14 +26,69 @@ logger = get_logger("CollectorBase")
 _LIVE_LOCK = threading.Lock()
 _LIVE_BROWSER_FRAME: Dict[str, Any] = {
     "active": False,
+    "mode": "idle",  # idle | api | web_scrape
+    "provider": "",
+    "site_name": "",
     "url": "",
     "title": "",
     "step": "Aguardando execução...",
+    "http_status": 0,
+    "items_found": 0,
+    "samples": [],
     "used_headless": True,
     "timestamp": "",
     "screenshot_b64": "",
     "seq": 0,
 }
+
+
+def reset_live_browser_frame(step: str = "Preparando coletores oficiais...") -> None:
+    """Limpa qualquer captura antiga no início de uma nova coleta."""
+    with _LIVE_LOCK:
+        _LIVE_BROWSER_FRAME.update({
+            "active": True,
+            "mode": "idle",
+            "provider": "",
+            "site_name": "",
+            "url": "",
+            "title": "",
+            "step": step,
+            "http_status": 0,
+            "items_found": 0,
+            "samples": [],
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "screenshot_b64": "",
+            "seq": _LIVE_BROWSER_FRAME["seq"] + 1,
+        })
+
+
+def update_live_api_frame(
+    provider: str,
+    site_name: str,
+    endpoint: str,
+    step: str,
+    http_status: int = 200,
+    items_found: int = 0,
+    samples: Optional[List[str]] = None,
+    active: bool = True,
+) -> None:
+    """Atualiza o Monitor Visual em modo API Oficial (sem mostrar tela de erro 404 ou print antigo)."""
+    with _LIVE_LOCK:
+        _LIVE_BROWSER_FRAME.update({
+            "active": active,
+            "mode": "api",
+            "provider": provider,
+            "site_name": site_name,
+            "url": endpoint,
+            "title": site_name,
+            "step": step,
+            "http_status": http_status,
+            "items_found": items_found,
+            "samples": list(samples or [])[:6],
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "screenshot_b64": "",
+            "seq": _LIVE_BROWSER_FRAME["seq"] + 1,
+        })
 
 
 def update_live_browser_frame(
@@ -46,10 +101,14 @@ def update_live_browser_frame(
 ) -> None:
     with _LIVE_LOCK:
         _LIVE_BROWSER_FRAME["active"] = active
+        _LIVE_BROWSER_FRAME["mode"] = "web_scrape"
+        _LIVE_BROWSER_FRAME["provider"] = "Navegador Playwright (Web Scraping)"
         if url:
             _LIVE_BROWSER_FRAME["url"] = url
+            _LIVE_BROWSER_FRAME["site_name"] = title or url
         if title:
             _LIVE_BROWSER_FRAME["title"] = title
+            _LIVE_BROWSER_FRAME["site_name"] = title
         if step:
             _LIVE_BROWSER_FRAME["step"] = step
         _LIVE_BROWSER_FRAME["used_headless"] = used_headless

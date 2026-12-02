@@ -14,7 +14,7 @@ from typing import Dict, Any, List, Tuple
 
 from app.config import TIMEZONE_NAME, PROJECT_ROOT
 from app.database import get_conn, get_secret, set_secret, get_all_settings
-from app.collectors.base import build_http_session
+from app.collectors.base import build_http_session, update_live_api_frame
 from app.normalizer import is_editorial_or_non_match_title
 from app.log_manager import get_logger
 
@@ -180,6 +180,14 @@ def collect_youtube_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]], 
         default_prefix = ch.get("default_prefix") or ""
 
         try:
+            update_live_api_frame(
+                "YouTube Data API v3 (Oficial Google)",
+                f"YouTube Oficial • {cname}",
+                f"{YT_PLAYLIST_ITEMS_URL}?channel={cid}",
+                f"Consultando transmissões ao vivo do canal {cname} ({target_date_iso})...",
+                http_status=200, items_found=len(events),
+                samples=[f"{e['HORA']} • {e['raw_title'][:60]}" for e in events[-5:]],
+            )
             video_ids = _fetch_channel_candidate_video_ids(sess, cid, api_key, search_start_utc, search_end_utc, timeout)
             if not video_ids:
                 logger.info(f"YouTube [{cname}]: nenhum vídeo recente localizado.")

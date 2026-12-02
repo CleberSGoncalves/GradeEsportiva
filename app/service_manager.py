@@ -171,19 +171,39 @@ def start_service() -> bool:
 
     pythonw = find_pythonw()
     start_script = str(APP_DIR / "start_service.py")
-    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | detached | SUBPROCESS_FLAGS
 
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOG_FILE, "a", encoding="utf-8") as log_out:
-        subprocess.Popen(
-            [pythonw, start_script],
-            cwd=str(PROJECT_ROOT),
-            creationflags=flags,
-            stdout=log_out,
-            stderr=log_out,
-            stdin=subprocess.DEVNULL,
+    # 1. Espelho do Monitor_Servicos: tenta iniciar via Tarefa Agendada nativa do Windows se instalada
+    started = False
+    task_res = subprocess.run(
+        f'schtasks /Query /TN "{TASK_NAME}"',
+        shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS,
+    )
+    if task_res.returncode == 0:
+        print(f"[*] Disparando via Tarefa Agendada '{TASK_NAME}'...")
+        subprocess.run(
+            f'schtasks /Run /TN "{TASK_NAME}"',
+            shell=True, capture_output=True, text=True, errors="replace", creationflags=SUBPROCESS_FLAGS,
         )
+        for _ in range(5):
+            time.sleep(1)
+            if is_port_listening(PORT):
+                started = True
+                break
+
+    if not started and not is_port_listening(PORT):
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | detached | SUBPROCESS_FLAGS
+
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as log_out:
+            subprocess.Popen(
+                [pythonw, start_script],
+                cwd=str(PROJECT_ROOT),
+                creationflags=flags,
+                stdout=log_out,
+                stderr=log_out,
+                stdin=subprocess.DEVNULL,
+            )
 
     for _ in range(25):
         time.sleep(1)

@@ -250,36 +250,43 @@ async function applySystemUpdate() {
   const progArea = document.getElementById("updProgressArea");
   const progText = document.getElementById("updProgressText");
   const progFill = document.getElementById("updProgressFill");
+  const oldSha = (document.getElementById("updLocalSha")?.textContent || "").trim();
 
   applyBtn.disabled = true;
   progArea.classList.remove("hidden");
-  progFill.style.width = "35%";
+  progFill.style.width = "30%";
   progText.textContent = "⏳ Baixando arquivos atualizados do GitHub (preservando banco e configurações)...";
 
   try {
     const res = await apiFetch("/api/system/apply-update", { method: "POST" });
-    progFill.style.width = "75%";
-    progText.textContent = `✅ ${res.message || "Arquivos atualizados!"} Reiniciando serviço Windows...`;
-    showToast(res.message || "Atualização aplicada! Aguardando reinício do serviço...", "success");
+    progFill.style.width = "65%";
+    progText.textContent = `✅ ${res.message || "Arquivos atualizados!"} Aguardando reinício do servidor...`;
+    showToast(res.message || "Atualização aplicada! Reiniciando serviço...", "success");
 
-    // Aguarda serviço reiniciar e recarrega automaticamente
     let attempts = 0;
+    let sawOffline = false;
     const waitReboot = setInterval(async () => {
       attempts++;
       try {
-        const h = await fetch("/api/health", { cache: "no-store" });
-        if (h.ok && attempts >= 2) {
-          clearInterval(waitReboot);
-          progFill.style.width = "100%";
-          progText.textContent = "🎉 Serviço reiniciado com sucesso! Recarregando página...";
-          setTimeout(() => window.location.reload(), 800);
+        const h = await fetch(`/api/health?_t=${Date.now()}`, { cache: "no-store" });
+        if (h.ok) {
+          const hd = await h.json();
+          const newSha = String(hd.commit_sha || "");
+          if (sawOffline || (newSha && oldSha && newSha !== oldSha) || attempts >= 5) {
+            clearInterval(waitReboot);
+            progFill.style.width = "100%";
+            progText.textContent = `🎉 Servidor reiniciado na versão ${hd.version_display || ""}! Recarregando...`;
+            setTimeout(() => { window.location.href = `/?updated=${Date.now()}`; }, 900);
+          }
         }
       } catch (_) {
-        progText.textContent = `🔄 Aguardando serviço voltar na porta 8095 (${attempts})...`;
+        sawOffline = true;
+        progFill.style.width = "82%";
+        progText.textContent = `🔄 Serviço reiniciando na porta 8095 (${attempts})...`;
       }
-      if (attempts > 25) {
+      if (attempts > 30) {
         clearInterval(waitReboot);
-        progText.textContent = "⚠️ Recarregue a página manualmente em instantes.";
+        progText.textContent = "⚠️ Recarregue a página manualmente (Ctrl+F5) para carregar a nova interface.";
         applyBtn.disabled = false;
       }
     }, 1500);
@@ -916,17 +923,48 @@ function startLiveBrowserPolling() {
   const poll = async () => {
     try {
       const f = await apiFetch("/api/browser/live-frame");
-      document.getElementById("liveBrowserStep").textContent = `${f.step || ""} ${f.timestamp ? `(${f.timestamp})` : ""}`;
-      document.getElementById("liveBrowserUrl").textContent = f.url || "";
+      const hdr = document.getElementById("liveBrowserHeaderTitle");
+      const stepEl = document.getElementById("liveBrowserStep");
+      const urlEl = document.getElementById("liveBrowserUrl");
+      const apiCard = document.getElementById("liveApiCard");
       const img = document.getElementById("liveBrowserImg");
-      if (f.screenshot_b64 && img) {
-        img.src = `data:image/jpeg;base64,${f.screenshot_b64}`;
-        img.classList.remove("hidden");
+
+      if (stepEl) stepEl.textContent = `${f.step || ""} ${f.timestamp ? `(${f.timestamp})` : ""}`;
+
+      if (f.mode === "api") {
+        if (hdr) hdr.textContent = `🔌 Monitor Visual — ${f.provider || "API Oficial"}`;
+        if (urlEl) urlEl.textContent = "";
+        if (img) img.classList.add("hidden");
+        if (apiCard) {
+          apiCard.classList.remove("hidden");
+          document.getElementById("liveApiSiteName").textContent = f.site_name || f.provider || "API Oficial";
+          document.getElementById("liveApiStatusBadge").textContent = `HTTP ${f.http_status || 200}`;
+          document.getElementById("liveApiCountBadge").textContent = `${f.items_found || 0} evento(s)`;
+          document.getElementById("liveApiEndpoint").textContent = f.url || "";
+          const samplesEl = document.getElementById("liveApiSamples");
+          const list = f.samples || [];
+          samplesEl.innerHTML = list.length
+            ? list.map((s) => `<div>✓ ${esc(s)}</div>`).join("")
+            : `<div style="color:var(--text-muted);">Consultando dados estruturados diretamente na API oficial...</div>`;
+        }
+      } else if (f.mode === "web_scrape" && f.screenshot_b64) {
+        if (hdr) hdr.textContent = "🌐 Monitor Visual — Navegador Web Scraping (Ao Vivo)";
+        if (urlEl) urlEl.textContent = f.url || "";
+        if (apiCard) apiCard.classList.add("hidden");
+        if (img) {
+          img.src = `data:image/jpeg;base64,${f.screenshot_b64}`;
+          img.classList.remove("hidden");
+        }
+      } else {
+        if (hdr) hdr.textContent = "👁️ Monitor Visual do Robô (Ao Vivo)";
+        if (urlEl) urlEl.textContent = f.url || "";
+        if (apiCard) apiCard.classList.add("hidden");
+        if (img) img.classList.add("hidden");
       }
     } catch (_) {}
   };
   poll();
-  STATE.liveScreenTimer = setInterval(poll, 1000);
+  STATE.liveScreenTimer = setInterval(poll, 850);
 }
 
 function stopLiveBrowserPolling() {
@@ -1038,8 +1076,28 @@ async function pollCollectionJob(jobId) {
   }
 }
 
-// --- Modal Exportar Excel ---
+// --- Modal Exportar Excel (com Barra de Progresso Real) ---
+function setExportProgress(show, pct = 0, text = "") {
+  const box = document.getElementById("exportProgressBox");
+  const fill = document.getElementById("exportProgressFill");
+  const txt = document.getElementById("exportProgressText");
+  const pctEl = document.getElementById("exportProgressPct");
+  const btns = ["btnDownloadNewExcel", "btnAppendUploadExcel", "btnAppendMasterExcel"];
+  btns.forEach((id) => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = show;
+  });
+  if (!box) return;
+  box.classList.toggle("hidden", !show);
+  if (show) {
+    if (fill) fill.style.width = `${Math.max(5, Math.min(100, pct))}%`;
+    if (txt) txt.textContent = text;
+    if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+  }
+}
+
 async function openExportModal() {
+  setExportProgress(false);
   if (!STATE.settings) {
     try {
       const s = await apiFetch("/api/settings");
@@ -1050,11 +1108,33 @@ async function openExportModal() {
   openModal("modalExport");
 }
 
-function downloadCanonicalExcel() {
-  const qs = buildEventFilterParams();
-  qs.set("token", STATE.token);
-  window.location.href = `/api/export/excel?${qs.toString()}`;
-  showToast("Download da planilha canônica iniciado!", "success");
+async function downloadCanonicalExcel() {
+  setExportProgress(true, 25, "⏳ Consultando registros filtrados da Grade...");
+  try {
+    const qs = buildEventFilterParams(true);
+    const resp = await apiFetch(`/api/export/excel?${qs.toString()}`);
+    setExportProgress(true, 75, "📊 Gerando arquivo Excel canônico (.xlsx)...");
+    const blob = await resp.blob();
+    const disp = resp.headers.get("Content-Disposition") || "";
+    const m = disp.match(/filename="([^"]+)"/);
+    const filename = m ? m[1] : "Grade_Esportiva.xlsx";
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    setExportProgress(true, 100, `✅ Planilha '${filename}' baixada (${Math.max(1, Math.round(blob.size / 1024))} KB)!`);
+    showToast(`Planilha '${filename}' exportada com sucesso!`, "success");
+    setTimeout(() => setExportProgress(false), 1800);
+  } catch (err) {
+    setExportProgress(false);
+    showToast(`Erro na exportação Excel: ${err.message}`, "error");
+  }
 }
 
 async function appendUploadExcel() {
@@ -1065,11 +1145,20 @@ async function appendUploadExcel() {
   }
   const fd = new FormData();
   fd.append("file", fileInput.files[0]);
-  const qs = buildEventFilterParams();
+  const qs = buildEventFilterParams(true);
   for (const [k, v] of qs.entries()) fd.append(k, v);
+
+  setExportProgress(true, 20, `📤 Enviando '${fileInput.files[0].name}' e verificando duplicatas...`);
+  let animPct = 20;
+  const animT = setInterval(() => {
+    animPct = Math.min(85, animPct + 8);
+    setExportProgress(true, animPct, "⚙️ Mesclando registros preservando estilos (zero duplicatas)...");
+  }, 450);
 
   try {
     const resp = await apiFetch("/api/export/append-upload", { method: "POST", body: fd });
+    clearInterval(animT);
+    setExportProgress(true, 92, "⬇️ Preparando download da planilha atualizada...");
     const appended = resp.headers.get("X-Grade-Appended") || "0";
     const dups = resp.headers.get("X-Grade-Duplicates") || "0";
     const blob = await resp.blob();
@@ -1081,8 +1170,12 @@ async function appendUploadExcel() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    setExportProgress(true, 100, `✅ Concluído! +${appended} novos anexados • ${dups} duplicatas bloqueadas.`);
     showToast(`Planilha atualizada! +${appended} novos anexados, ${dups} duplicatas bloqueadas.`, "success");
+    setTimeout(() => setExportProgress(false), 2400);
   } catch (err) {
+    clearInterval(animT);
+    setExportProgress(false);
     showToast(err.message, "error");
   }
 }
@@ -1090,12 +1183,16 @@ async function appendUploadExcel() {
 async function appendMasterExcel() {
   const filePath = document.getElementById("exportMasterPathInput").value.trim();
   const payload = { file_path: filePath };
-  for (const [k, v] of buildEventFilterParams().entries()) payload[k] = v;
+  for (const [k, v] of buildEventFilterParams(true).entries()) payload[k] = v;
+
+  setExportProgress(true, 35, "💾 Criando backup e anexando registros na planilha mestre...");
   try {
     const res = await apiFetch("/api/export/append-master", { method: "POST", body: JSON.stringify(payload) });
+    setExportProgress(true, 100, `✅ Gravado! +${res.appended} novos • ${res.duplicates_skipped} duplicatas bloqueadas.`);
     showToast(`Planilha mestre gravada! +${res.appended} novos, ${res.duplicates_skipped} duplicatas bloqueadas.`, "success");
-    closeModal("modalExport");
+    setTimeout(() => { setExportProgress(false); closeModal("modalExport"); }, 1400);
   } catch (err) {
+    setExportProgress(false);
     showToast(err.message, "error");
   }
 }

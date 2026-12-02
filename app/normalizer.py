@@ -28,12 +28,14 @@ NOISE_SEGMENTS_RE = re.compile(
 # Palavras que identificam programas de debate/noticiário/entrevista (NÃO são partidas esportivas)
 NON_EVENT_SHOW_PATTERNS = re.compile(
     r"(?:"
-    r"\b(?:geral\s+caz[eé]tv|central\s+do\s+\w+|resenha|podcast|coletiva|entrevista|debate|"
-    r"react|pr[eé]-?jogo|p[oó]s-?jogo|an[aá]lise|bastidores|not[ií]cias|mercado\s+da\s+bola|"
-    r"giro\s+da\s+rodada|cortes|quem\s+vai\s+escapar|rebaixamento|segue\s+na\s+lideran[çc]a|"
-    r"pr[oó]ximo\s+dos\s+\d+|muito\s+mais|tudo\s+sobre|opini[aã]o|mesa\s+redonda|esporte\s+espetacular|"
+    r"\b(?:geral\s+caz[eé]tv|central\s+do\s+\w+|quadra\s+aberta|resenha|podcast|coletiva|"
+    r"entrevist\w*|bate-?papo|conversa\s+com|debate|react|pr[eé]-?jogo|p[oó]s-?jogo|"
+    r"an[aá]lise|bastidores|not[ií]cias|mercado\s+da\s+bola|giro\s+da\s+rodada|cortes|"
+    r"quem\s+vai\s+escapar|rebaixamento|segue\s+na\s+lideran[çc]a|pr[oó]ximo\s+dos\s+\d+|"
+    r"muito\s+mais|tudo\s+sobre|opini[aã]o|mesa\s+redonda|esporte\s+espetacular|"
     r"globo\s+esporte|sportscenter|linha\s+de\s+passe|sele[çc][aã]o\s+sportv|t[aá]\s+na\s+[aá]rea|"
-    r"redac[aã]o\s+sportv|troca\s+de\s+passes|boleiragem|bem\s+amigos)\b"
+    r"redac[aã]o\s+sportv|troca\s+de\s+passes|boleiragem|bem\s+amigos|document[aá]rio|"
+    r"sorteio\s+d[aeo]s?|cerim[oô]nia\s+de)\b"
     r"|[?!]{1}"
     r")",
     re.IGNORECASE,
@@ -321,6 +323,9 @@ def _beautify_competition_name(body_upper: str, prefix_code: str) -> str:
         (r"^SUPERLIGA\s+FEMININA\b.*", "SUPERLIGA F"),
         (r"^LIGA\s+NACIONAL\s+DE\s+FUTSAL\b.*", "LIGA NACIONAL"),
         (r"^NOVO\s+BASQUETE\s+BRASIL\b.*", "NBB"),
+        (r"^T[ÊE]NIS\s+DE\s+MESA\s+", ""),
+        (r"^FUTEBOL\s+DE\s+CAMPO\s+", ""),
+        (r"^V[ÔO]LEI\s+DE\s+QUADRA\s+", ""),
     ]
     for pat, repl in replacements:
         if re.match(pat, b):
@@ -443,6 +448,11 @@ def normalize_event_record(
 
     if is_individual and away_team.lower() in ("", "-", "n/a", "tbd", "none", "null"):
         away_team = ""
+
+    # Blindagem universal: impede frases editoriais/entrevistas entrarem como TIME CASA em esportes coletivos
+    if not away_team and not is_individual and source_slug not in ("manual", "excel_import"):
+        if is_editorial_or_non_match_title(raw_title or home_team, allow_individual=False):
+            return None
 
     dedup_key = compute_dedup_key(event_date, event_time, home_team, broadcaster)
 
