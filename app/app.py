@@ -865,22 +865,35 @@ def api_cleanup_normalize_events(user: Dict[str, Any] = Depends(require_operator
                 removed_foreign += 1
                 continue
 
-            # 3. Re-normaliza emissora, prefixo (removendo prefixo antigo para reclassificar) e campeonato
+            # 3. Re-normaliza times, emissora, prefixo (removendo prefixo antigo para reclassificar) e campeonato
             raw_comp_no_pref = re.sub(r"^[A-Z]{3}\s+", "", str(d.get("championship") or "")).strip()
-            norm = normalize_event_record({
-                "DATA": d["event_date"],
-                "HORA": d["event_time"],
-                "EMISSORA": d["broadcaster"],
-                "TIME CASA": d["home_team"],
-                "TIME VISITANTE": d["away_team"],
-                "CAMPEONATO": raw_comp_no_pref,
-                "raw_title": d.get("raw_title", ""),
-            })
+            raw_title = str(d.get("raw_title") or "").strip()
+            reparse_from_title = (
+                d.get("source_slug") == "youtube_official"
+                and bool(raw_title)
+            )
+            norm = normalize_event_record(
+                {
+                    "DATA": d["event_date"],
+                    "HORA": d["event_time"],
+                    "EMISSORA": d["broadcaster"],
+                    "TIME CASA": "" if reparse_from_title else d["home_team"],
+                    "TIME VISITANTE": "" if reparse_from_title else d["away_team"],
+                    "CAMPEONATO": raw_comp_no_pref,
+                    "raw_title": raw_title,
+                },
+                source_slug=d.get("source_slug") or "",
+                source_name=d.get("source_name") or "",
+            )
             if not norm:
+                conn.execute("DELETE FROM events WHERE id = ?", (eid,))
+                removed_editorial += 1
                 continue
 
             changed = (
-                norm["broadcaster"] != d["broadcaster"]
+                norm["home_team"] != d["home_team"]
+                or norm["away_team"] != d["away_team"]
+                or norm["broadcaster"] != d["broadcaster"]
                 or norm["championship"] != d["championship"]
                 or norm["prefix_code"] != d["prefix_code"]
                 or norm["dedup_key"] != d["dedup_key"]
@@ -893,10 +906,14 @@ def api_cleanup_normalize_events(user: Dict[str, Any] = Depends(require_operator
                 else:
                     conn.execute(
                         """UPDATE events
-                           SET broadcaster = ?, championship = ?, prefix_code = ?,
-                               dedup_key = ?, updated_at = ?, updated_by = ?
+                           SET home_team = ?, away_team = ?, broadcaster = ?, championship = ?,
+                               prefix_code = ?, dedup_key = ?, updated_at = ?, updated_by = ?
                            WHERE id = ?""",
-                        (norm["broadcaster"], norm["championship"], norm["prefix_code"], norm["dedup_key"], now, user["username"], eid),
+                        (
+                            norm["home_team"], norm["away_team"], norm["broadcaster"],
+                            norm["championship"], norm["prefix_code"], norm["dedup_key"],
+                            now, user["username"], eid,
+                        ),
                     )
                     updated_count += 1
 

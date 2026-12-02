@@ -255,3 +255,89 @@ def test_v122_interview_filter_tms_cleanup_and_ghost_rows_excel(tmp_path: Path):
     val = validate_master_excel_path(str(ghost_file))
     assert val["success"] is True
     assert val["existing_rows"] == 1
+
+
+def test_v123_youtube_team_prefix_colon_noise_and_score_cleanup():
+    # Caso exato do print do usuário:
+    ev1 = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "23:07",
+            "EMISSORA": "CazéTV",
+            "raw_title": "TÊNIS DE MESA (SOM AMBIENTE): BRASIL X SUÉCIA | COPA DO MUNDO POR EQUIPES MISTAS",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev1 is not None
+    assert ev1["TIME CASA"] == "BRASIL"
+    assert ev1["TIME VISITANTE"] == "SUÉCIA"
+    assert ev1["prefix_code"] == "TMS"
+    assert ev1["CAMPEONATO"] == "TMS COPA DO MUNDO POR EQUIPES MISTAS"
+
+    # Emojis, hashtags e chamadas com '!' ou ':' antes do time
+    ev2 = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "20:00",
+            "EMISSORA": "CazéTV",
+            "raw_title": "🔴 AO VIVO COM IMAGENS: CORINTHIANS X PALMEIRAS (SOM AMBIENTE) - FINAL DO PAULISTÃO 2026 #CazéTV",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev2["TIME CASA"] == "CORINTHIANS"
+    assert ev2["TIME VISITANTE"] == "PALMEIRAS"
+    assert ev2["CAMPEONATO"] == "FUT PAULISTA"
+
+    # Placar colado no X em live encerrada é removido; número legítimo de clube (Schalke 04) é preservado
+    ev3 = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "18:00",
+            "EMISSORA": "Canal GOAT",
+            "raw_title": "FLAMENGO 2 X 1 VASCO | SEMIFINAL DO CARIOCA",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev3["TIME CASA"] == "FLAMENGO"
+    assert ev3["TIME VISITANTE"] == "VASCO"
+
+    ev4 = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "15:30",
+            "EMISSORA": "Canal GOAT",
+            "raw_title": "SCHALKE 04 X BAYERN | BUNDESLIGA",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev4["TIME CASA"] == "SCHALKE 04"
+    assert ev4["TIME VISITANTE"] == "BAYERN"
+
+    # Colon no visitante separando campeonato + modalidade antes do mandante
+    ev5 = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "19:00",
+            "EMISSORA": "CazéTV",
+            "raw_title": "BASQUETE FEMININO (SOM AMBIENTE): BRASIL X ARGENTINA: AMISTOSO",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev5["TIME CASA"] == "BRASIL"
+    assert ev5["TIME VISITANTE"] == "ARGENTINA"
+    assert ev5["prefix_code"] == "BAS"
+
+    # Registro já salvo sujo no banco com TIME CASA = "TÊNIS DE MESA (SOM AMBIENTE): BRASIL" também é limpo
+    ev6 = normalize_event_record(
+        {
+            "DATA": "01/12/2026",
+            "HORA": "23:07",
+            "EMISSORA": "CazéTV",
+            "TIME CASA": "TÊNIS DE MESA (SOM AMBIENTE): BRASIL",
+            "TIME VISITANTE": "SUÉCIA",
+            "CAMPEONATO": "TMS COPA DO MUNDO POR EQUIPES MISTAS",
+        },
+        source_slug="youtube_official",
+    )
+    assert ev6["TIME CASA"] == "BRASIL"
+    assert ev6["TIME VISITANTE"] == "SUÉCIA"

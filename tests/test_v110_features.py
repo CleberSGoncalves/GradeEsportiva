@@ -236,3 +236,27 @@ def test_v122_live_api_telemetry_and_update_alias():
         # Sem login deve retornar 401 na rota alias /api/system/update
         r_unauth = client.post("/api/system/update")
         assert r_unauth.status_code == 401
+
+        # 3. Higienizar Base corrige TIME CASA sujo do YouTube já persistido no SQLite
+        with get_conn() as conn:
+            conn.execute(
+                """INSERT INTO events
+                   (event_date, event_date_iso, broadcaster, event_time, home_team, away_team,
+                    championship, prefix_code, source_slug, source_name, raw_title, dedup_key,
+                    created_at, updated_at, updated_by, is_manual)
+                   VALUES
+                   ('01/12/2026','2026-12-01','CazéTV','23:07','TÊNIS DE MESA (SOM AMBIENTE): BRASIL','SUÉCIA',
+                    'TMS COPA DO MUNDO POR EQUIPES MISTAS','TMS','youtube_official','YouTube',
+                    'TÊNIS DE MESA (SOM AMBIENTE): BRASIL X SUÉCIA | COPA DO MUNDO POR EQUIPES MISTAS',
+                    'clean_v123_tms','2026-12-02','2026-12-02','sys',0)"""
+            )
+        cl = client.post("/api/events/cleanup-normalize", headers=ah)
+        assert cl.status_code == 200
+        with get_conn() as conn:
+            tms_row = conn.execute(
+                "SELECT home_team, away_team, championship FROM events WHERE event_date_iso = '2026-12-01' AND event_time = '23:07' AND broadcaster = 'CazéTV'"
+            ).fetchone()
+            assert tms_row is not None
+            assert tms_row["home_team"] == "BRASIL"
+            assert tms_row["away_team"] == "SUÉCIA"
+            assert tms_row["championship"] == "TMS COPA DO MUNDO POR EQUIPES MISTAS"

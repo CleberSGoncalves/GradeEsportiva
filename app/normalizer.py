@@ -68,8 +68,13 @@ def is_editorial_or_non_match_title(title: str, allow_individual: bool = False) 
         return True
     has_matchup = bool(MATCH_SPLIT_RE.search(t))
     if has_matchup:
-        # Mesmo com 'x', descarta pré-jogo/pós-jogo/react/cortes/melhores momentos
-        if re.search(r"\b(?:pr[eé]-?jogo|p[oó]s-?jogo|react|melhores\s+momentos|cortes|gols\s+de|coletiva|an[aá]lise)\b", t, re.IGNORECASE):
+        # Mesmo com 'x', descarta pré-jogo/pós-jogo/react/cortes/melhores momentos/compacto/esquenta
+        if re.search(
+            r"\b(?:pr[eé]-?jogo|p[oó]s-?jogo|esquenta|react|melhores\s+momentos|cortes|gols\s+de|"
+            r"compacto|resumo|bastidores|zona\s+mista|coletiva|an[aá]lise|entrevist\w*|treino\s+aberto|aquecimento)\b",
+            t,
+            re.IGNORECASE,
+        ):
             return True
         return False
 
@@ -296,7 +301,11 @@ def infer_prefix_and_championship(
 
 
 def _beautify_competition_name(body_upper: str, prefix_code: str) -> str:
-    b = re.sub(r"\s+", " ", (body_upper or "")).strip(" -|:/")
+    b = re.sub(r"#\S+", "", (body_upper or ""))
+    b = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]+", " ", b)
+    b = re.sub(r"\s+", " ", b).strip(" -|:/")
+    # Remove preposição solta no início (ex: "FINAL DO PAULISTÃO" -> "DO PAULISTÃO" -> "PAULISTÃO")
+    b = re.sub(r"^(?:DO|DA|DOS|DAS|DE)\s+", "", b).strip()
     if not b:
         return "COMPETICAO OFICIAL"
     # Limpa redundâncias comuns
@@ -365,17 +374,48 @@ def parse_match_title(title: str) -> Tuple[str, str, str]:
 
     home, away = "", ""
     if match_seg:
-        # Remove prefixos tipo "AO VIVO:", "JOGO COMPLETO:", "EVENTO COMPLETO:"
-        match_seg = re.sub(
-            r"^(?:ao\s+vivo|live|transmiss[aã]o(?:\s+completa)?|jogo\s+completo|evento\s+completo|partida\s+completa|jogo\s*\d*)\s*[:\-]\s*",
-            "",
-            match_seg,
-            flags=re.IGNORECASE,
-        ).strip()
+        # Remove hashtags e emojis/símbolos decorativos do segmento do confronto
+        match_seg = re.sub(r"#\S+", "", match_seg).strip()
         parts = MATCH_SPLIT_RE.split(match_seg, maxsplit=1)
         if len(parts) == 2:
-            home = _clean_team_name(parts[0])
-            away = _clean_team_name(parts[1])
+            raw_h_part, raw_a_part = parts[0].strip(), parts[1].strip()
+
+            # Se houver prefixo antes de ':' (ex: "TÊNIS DE MESA (SOM AMBIENTE): BRASIL",
+            # "JOGO COMPLETO: ESPANYOL", "FUTEBOL FEMININO: CORINTHIANS"), extrai só o time após o último ':'
+            # (preservando horários com dígitos tipo 21:30).
+            colon_h = list(re.finditer(r"(?<!\d):(?!\d)", raw_h_part))
+            if colon_h:
+                prefix_before_colon = raw_h_part[:colon_h[-1].start()].strip()
+                candidate_home = raw_h_part[colon_h[-1].end():].strip()
+                if candidate_home:
+                    raw_h_part = candidate_home
+                    # Mantém informação útil de campeonato caso não haja outros segmentos
+                    if prefix_before_colon and not other_segs:
+                        cleaned_pref = NOISE_SEGMENTS_RE.sub("", prefix_before_colon).strip(" -|:/()[]")
+                        if cleaned_pref:
+                            other_segs.append(cleaned_pref)
+
+            # Se houver ':' após o visitante (ex: "SUÉCIA: COPA DO MUNDO"), separa time de campeonato
+            colon_a = re.search(r"(?<!\d):(?!\d)", raw_a_part)
+            if colon_a:
+                candidate_away = raw_a_part[:colon_a.start()].strip()
+                suffix_after_colon = raw_a_part[colon_a.end():].strip()
+                if candidate_away:
+                    raw_a_part = candidate_away
+                    if suffix_after_colon:
+                        cleaned_suf = NOISE_SEGMENTS_RE.sub("", suffix_after_colon).strip(" -|:/()[]")
+                        if cleaned_suf:
+                            other_segs.insert(0, cleaned_suf)
+
+            # Remove placar colado no 'X' apenas quando ambos os lados têm placar (ex: "FLAMENGO 2 X 1 PALMEIRAS")
+            m_sh = re.match(r"^(.+?)\s+(\d{1,3})$", raw_h_part)
+            m_sa = re.match(r"^(\d{1,3})\s+(.+)$", raw_a_part)
+            if m_sh and m_sa:
+                raw_h_part = m_sh.group(1).strip()
+                raw_a_part = m_sa.group(2).strip()
+
+            home = _clean_team_name(raw_h_part)
+            away = _clean_team_name(raw_a_part)
     else:
         # Evento individual (Stock Car, Surfe, MotoGP, etc.)
         first_clean = NOISE_SEGMENTS_RE.sub("", segments[0] if segments else raw).strip(" -|:/")
@@ -386,9 +426,58 @@ def parse_match_title(title: str) -> Tuple[str, str, str]:
     return home, away, comp
 
 
+_TEAM_PAREN_NOISE_RE = re.compile(
+    r"[\[\(][^\]\)]*(?:"
+    r"ao\s+vivo|live|hd|full\s*hd|4k|som\s+ambiente|sem\s+narra[cç][aã]o|sinal\s+limpo|"
+    r"com\s+imagens|c[aâ]mera|transmiss[aã]o|narra[cç][aã]o|jogo\s+completo|completo|"
+    r"melhores\s+momentos|reprise|jogo\s*\d+|ida|volta|exclusivo|gr[aá]tis"
+    r")[^\]\)]*[\]\)]",
+    re.IGNORECASE,
+)
+
+_TEAM_LEADING_LABEL_RE = re.compile(
+    r"^(?:"
+    r"ao\s+vivo(?:\s+com\s+imagens)?|live|transmiss[aã]o(?:\s+oficial|\s+completa|\s+ao\s+vivo)?|"
+    r"jogo\s+completo|evento\s+completo|partida\s+completa|com\s+imagens|"
+    r"som\s+ambiente|sem\s+narra[cç][aã]o|sinal\s+limpo|"
+    r"t[eê]nis\s+de\s+mesa|v[oô]lei\s+de\s+praia|beach\s+tennis|futebol\s+de\s+areia|"
+    r"futebol\s+feminino|futebol\s+masculino|basquete\s+feminino|basquete\s+masculino|"
+    r"v[oô]lei\s+feminino|v[oô]lei\s+masculino"
+    r")\s*(?:[:\-–—!|]\s*|\s+)",
+    re.IGNORECASE,
+)
+
+
 def _clean_team_name(name: str) -> str:
-    txt = NOISE_SEGMENTS_RE.sub("", str(name or ""))
-    txt = re.sub(r"[\[\(][^\]\)]*(?:ao vivo|live|hd|4k)[^\]\)]*[\]\)]", "", txt, flags=re.IGNORECASE)
+    txt = str(name or "").strip()
+    if not txt:
+        return ""
+    # Remove hashtags e emojis/pictogramas decorativos (mantendo acentos latinos)
+    txt = re.sub(r"#\S+", "", txt)
+    txt = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]+", " ", txt)
+    # Se ainda houver prefixo editorial/modalidade antes de ':' (ex: "TÊNIS DE MESA (SOM AMBIENTE): BRASIL"),
+    # mantém somente o nome do time após o último ':' não numérico.
+    colons = list(re.finditer(r"(?<!\d):(?!\d)", txt))
+    if colons:
+        after_colon = txt[colons[-1].end():].strip()
+        if after_colon:
+            txt = after_colon
+    # Remove tags entre parênteses/colchetes de transmissão (ex: "(SOM AMBIENTE)", "(COM IMAGENS)", "[AO VIVO]")
+    txt = _TEAM_PAREN_NOISE_RE.sub("", txt)
+    # Remove exclamação de chamada inicial tipo "AO VIVO! BRASIL" ou "AGORA! FLAMENGO"
+    txt = re.sub(
+        r"^(?:ao\s+vivo|live|agora|hoje|aten[cç][aã]o|imperd[ií]vel|joga[cç]o|cl[aá]ssico|decis[aã]o|final|semifinal|estreia)\b[^!]*!\s*",
+        "",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    # Remove rótulos iniciais repetidos (ex: "TÊNIS DE MESA BRASIL", "SOM AMBIENTE BRASIL", "AO VIVO BRASIL")
+    for _ in range(3):
+        new_txt = _TEAM_LEADING_LABEL_RE.sub("", txt).strip()
+        if new_txt == txt or not new_txt:
+            break
+        txt = new_txt
+    txt = NOISE_SEGMENTS_RE.sub("", txt)
     txt = re.sub(r"^\d+\s*[°ºª]?\s*[-:]\s*", "", txt)
     txt = re.sub(r"\s+", " ", txt).strip(" -|:/•–—!?,.")
     return txt[:120]
