@@ -11,7 +11,9 @@ from app.normalizer import (
     infer_prefix_and_championship,
     normalize_broadcaster,
     compute_dedup_key,
+    is_editorial_or_non_match_title,
 )
+from app.collectors.epg_collector import is_valid_brazil_broadcaster
 from app.excel_exporter import (
     build_canonical_workbook_bytes,
     append_events_to_file,
@@ -144,3 +146,40 @@ def test_excel_export_and_safe_append_zero_duplicates(tmp_path: Path):
     assert up_stats["appended"] == 0
     assert up_stats["duplicates_skipped"] == 2
     assert len(out_bytes) > 1000
+
+
+def test_regression_screenshot_bugs_talkshows_prefix_us_rsns_and_comp_cleanup():
+    # Bug 1: Programas de debate/manchete sem jogo devem ser filtrados
+    assert is_editorial_or_non_match_title("A ÚLTIMA PROMETE! QUEM VAI ESCAPAR DO REBAIXAMENTO? GERAL CAZÉTV", allow_individual=False) is True
+    assert is_editorial_or_non_match_title("CR7 CADA VEZ MAIS PRÓXIMO DOS 1000, AL HILAL SEGUE NA LIDERANÇA E MUITO MAIS | CENTRAL DO SAUDITÃO", allow_individual=False) is True
+    assert is_editorial_or_non_match_title("BRASIL X MÉXICO | ELIMINATÓRIAS DA COPA DO MUNDO DE BASQUETE", allow_individual=False) is False
+    assert is_editorial_or_non_match_title("E-STOCK 2026 | 2ª ETAPA", allow_individual=True) is False
+
+    # Bug 2: "ELIMINATÓRIAS DA COPA DO MUNDO DE BASQUETE" DEVE ser BAS, não FUT!
+    ev_bas = normalize_event_record({
+        "DATA": "30/11/2026", "HORA": "19:30", "EMISSORA": "CazéTV",
+        "raw_title": "BRASIL X MÉXICO | ELIMINATÓRIAS DA COPA DO MUNDO DE BASQUETE",
+    })
+    assert ev_bas["prefix_code"] == "BAS"
+    assert ev_bas["TIME CASA"] == "BRASIL"
+    assert ev_bas["TIME VISITANTE"] == "MÉXICO"
+    assert ev_bas["CAMPEONATO"].startswith("BAS ")
+
+    # Bug 3: Emissoras locais dos EUA bloqueadas; brasileiras aceitas
+    for us_rsn in ("MNMT", "DAZN (YES)", "KSBI", "NBCSN", "Thunder App", "Bucks App", "DAZN SAS", "KFAA-TV", "MavsTV", "MyMi"):
+        assert is_valid_brazil_broadcaster(us_rsn) is False, f"{us_rsn} deveria ser bloqueada"
+    for br_ch in ("ESPN", "ESPN 2", "Disney+", "SporTV", "Premiere", "Globo", "CazéTV", "Prime Video", "BandSports", "NBA League Pass"):
+        assert is_valid_brazil_broadcaster(br_ch) is True, f"{br_ch} deveria ser aceita"
+
+    # Bug 4: sportv minúsculo -> SporTV e limpeza de campeonato
+    assert normalize_broadcaster("sportv") == "SporTV"
+    ev_it = normalize_event_record({
+        "DATA": "30/11/2026", "HORA": "15:47", "EMISSORA": "CazéTV",
+        "raw_title": "JOGO COMPLETO: CAGLIARI X MILAN | SÉRIE A ITALIANA 26/27 | 13ª RODADA",
+    })
+    assert ev_it["CAMPEONATO"] == "FUT ITALIANO"
+    ev_sub17 = normalize_event_record({
+        "DATA": "30/11/2026", "HORA": "09:15", "EMISSORA": "CazéTV",
+        "raw_title": "JOGO COMPLETO: BRASIL X MOÇAMBIQUE | COPA DO MUNDO SUB-17 2026 | 16 AVOS DE FINAL",
+    })
+    assert ev_sub17["CAMPEONATO"] == "FUT MUNDIAL SUB-17"

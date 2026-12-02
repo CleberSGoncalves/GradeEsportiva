@@ -1,8 +1,8 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "app_name": "GradeEsportiva - Central de Grade Esportiva",
   "release_date": "2026-12-01",
   "port": 8095,
   "commit_sha": "auto",
-  "description": "Radar de Descoberta Automática de Novas Fontes (Oficiais e Alternativas) todo dia às 10:00 BRT ou sob demanda, com aprovação em 1 clique para integrar na rotina de coleta."
+  "description": "Filtro anti-debates/programas no YouTube, prioridade de modalidade (BAS Basquete vs FUT), filtro de emissoras oficiais do Brasil na ESPN NBA, normalização limpa de campeonatos/SporTV e botão 1-clique Higienizar Base."
 }

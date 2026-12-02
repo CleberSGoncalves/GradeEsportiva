@@ -78,10 +78,14 @@ DEFAULT_PREFIXES: List[Dict[str, Any]] = [
 ]
 
 DEFAULT_BROADCASTER_ALIASES: List[Dict[str, str]] = [
+    {"alias": "sportv", "canonical": "SporTV"},
     {"alias": "sportv 1", "canonical": "SporTV"},
     {"alias": "sportv 2", "canonical": "SporTV 2"},
     {"alias": "sportv 3", "canonical": "SporTV 3"},
     {"alias": "sportv4k", "canonical": "SporTV"},
+    {"alias": "ge tv", "canonical": "Ge TV"},
+    {"alias": "ge.globo", "canonical": "ge.globo"},
+    {"alias": "globoplay", "canonical": "Globoplay"},
     {"alias": "premiere clubes", "canonical": "Premiere"},
     {"alias": "premiere fc", "canonical": "Premiere"},
     {"alias": "premiere 2", "canonical": "Premiere"},

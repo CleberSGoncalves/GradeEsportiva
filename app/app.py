@@ -38,7 +38,8 @@ from app.auth import (
 from app.ldap_manager import (
     get_ldap_config, save_ldap_config, test_ldap_connection, search_ldap_directory,
 )
-from app.normalizer import normalize_event_record
+from app.normalizer import normalize_event_record, is_editorial_or_non_match_title
+from app.collectors.epg_collector import is_valid_brazil_broadcaster
 from app.excel_exporter import (
     build_canonical_workbook_bytes, append_events_to_file,
     append_events_to_bytes, validate_master_excel_path, import_events_from_excel_bytes,
@@ -819,6 +820,97 @@ def api_bulk_events(req: BulkEventsRequest, user: Dict[str, Any] = Depends(requi
 
     logger.info(f"Ação em lote '{req.action}' por {user['username']}: {affected} evento(s) afetados.")
     return {"success": True, "affected": affected}
+
+
+@app.post("/api/events/cleanup-normalize")
+def api_cleanup_normalize_events(user: Dict[str, Any] = Depends(require_operator)):
+    """
+    Higieniza e re-normaliza os eventos já salvos no banco:
+      1. Remove programas/debates editoriais (sem confronto em modalidade coletiva)
+      2. Remove emissoras regionais estrangeiras (EUA RSNs) vazadas de feeds globais
+      3. Re-aplica normalização canônica de emissora (ex: sportv -> SporTV), prefixo
+         (ex: Basquete -> BAS) e campeonato limpo, deduplicando colisões.
+    """
+    removed_editorial = 0
+    removed_foreign = 0
+    removed_dups = 0
+    updated_count = 0
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM events ORDER BY id ASC").fetchall()
+        for r in rows:
+            d = dict(r)
+            eid = d["id"]
+            if d.get("is_manual"):
+                continue
+
+            # 1. Remove debates/programas editoriais do YouTube sem confronto em modalidade coletiva
+            allow_indiv = d.get("prefix_code", "") in ("AUT", "MTC", "SRF", "SKT")
+            if not (d.get("away_team") or "").strip():
+                check_title = d.get("raw_title") or d.get("home_team") or ""
+                if is_editorial_or_non_match_title(check_title, allow_individual=allow_indiv):
+                    conn.execute("DELETE FROM events WHERE id = ?", (eid,))
+                    removed_editorial += 1
+                    continue
+
+            # 2. Remove emissoras regionais dos EUA vindas da ESPN NBA
+            if d.get("source_slug") == "espn_epg" and not is_valid_brazil_broadcaster(d.get("broadcaster", "")):
+                conn.execute("DELETE FROM events WHERE id = ?", (eid,))
+                removed_foreign += 1
+                continue
+
+            # 3. Re-normaliza emissora, prefixo (removendo prefixo antigo para reclassificar) e campeonato
+            raw_comp_no_pref = re.sub(r"^[A-Z]{3}\s+", "", str(d.get("championship") or "")).strip()
+            norm = normalize_event_record({
+                "DATA": d["event_date"],
+                "HORA": d["event_time"],
+                "EMISSORA": d["broadcaster"],
+                "TIME CASA": d["home_team"],
+                "TIME VISITANTE": d["away_team"],
+                "CAMPEONATO": raw_comp_no_pref,
+                "raw_title": d.get("raw_title", ""),
+            })
+            if not norm:
+                continue
+
+            changed = (
+                norm["broadcaster"] != d["broadcaster"]
+                or norm["championship"] != d["championship"]
+                or norm["prefix_code"] != d["prefix_code"]
+                or norm["dedup_key"] != d["dedup_key"]
+            )
+            if changed:
+                conflict = conn.execute("SELECT id FROM events WHERE dedup_key = ? AND id != ?", (norm["dedup_key"], eid)).fetchone()
+                if conflict:
+                    conn.execute("DELETE FROM events WHERE id = ?", (eid,))
+                    removed_dups += 1
+                else:
+                    conn.execute(
+                        """UPDATE events
+                           SET broadcaster = ?, championship = ?, prefix_code = ?,
+                               dedup_key = ?, updated_at = ?, updated_by = ?
+                           WHERE id = ?""",
+                        (norm["broadcaster"], norm["championship"], norm["prefix_code"], norm["dedup_key"], now, user["username"], eid),
+                    )
+                    updated_count += 1
+
+        record_event_audit(
+            conn, None, "cleanup_normalize", user["username"],
+            f"Higienização da base: {updated_count} re-normalizados, {removed_editorial} debates removidos, {removed_foreign} emissoras EUA removidas, {removed_dups} duplicatas fundidas.",
+            {}, {"updated": updated_count, "removed_editorial": removed_editorial, "removed_foreign": removed_foreign, "removed_dups": removed_dups},
+        )
+
+    logger.info(
+        f"Higienização concluída por {user['username']}: updated={updated_count}, editorial={removed_editorial}, foreign={removed_foreign}, dups={removed_dups}"
+    )
+    return {
+        "success": True,
+        "updated": updated_count,
+        "removed_editorial": removed_editorial,
+        "removed_foreign": removed_foreign,
+        "removed_dups": removed_dups,
+    }
 
 
 @app.get("/api/audit/events")

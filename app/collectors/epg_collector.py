@@ -28,6 +28,31 @@ NON_BROADCASTER_LABELS = {
     "ingressos", "tempo real", "acompanhe", "ge.globo tempo real",
 }
 
+# Whitelist estrita de emissoras válidas no Brasil / LATAM (bloqueia RSNs locais dos EUA como MavsTV, KFAA-TV, Bucks App, MNMT, KSBI)
+BRAZIL_BROADCASTER_PATTERNS = re.compile(
+    r"^(?:"
+    r"espn(?:\s*[1-6]|\s+brasil|\s+extra)?|"
+    r"disney\+|disney\s+plus|star\+|"
+    r"sportv(?:\s*[1-4])?|premiere(?:\s*\d+|\s+clubes|\s+fc)?|"
+    r"globo|tv\s+globo|ge\.globo|ge\s+tv|globoplay|"
+    r"caz[eé]\s*tv|canal\s+goat|goat|"
+    r"prime\s+video|amazon\s+prime(?:\s+video)?|"
+    r"tnt(?:\s+sports)?|max|hbo\s+max|paramount\+|"
+    r"band(?:\s*sports)?|record|sbt|cultura|redetv|"
+    r"nsports|lnf\s*tv|combate|nosso\s+futebol|zapping|"
+    r"apple\s+tv\+|fifa\+|onefootball|ufc\s+fight\s+pass|f1\s*tv|"
+    r"nba\s+league\s+pass|youtube(?:\s+.+)?|dazn"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_valid_brazil_broadcaster(name: str) -> bool:
+    clean = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not clean:
+        return False
+    return bool(BRAZIL_BROADCASTER_PATTERNS.match(clean))
+
 ESPN_SCOREBOARD_FEEDS = [
     ("FUT BRASILEIRO A", "https://site.api.espn.com/apis/site/v2/sports/soccer/bra.1/scoreboard"),
     ("FUT BRASILEIRO B", "https://site.api.espn.com/apis/site/v2/sports/soccer/bra.2/scoreboard"),
@@ -246,15 +271,15 @@ def collect_espn_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]],
                 broadcasters: List[str] = []
                 for bc in comp_obj.get("broadcasts", []):
                     for nm in bc.get("names", []):
-                        if nm and nm not in broadcasters:
+                        if nm and is_valid_brazil_broadcaster(nm) and nm not in broadcasters:
                             broadcasters.append(nm)
                 for gbc in comp_obj.get("geoBroadcasts", []):
                     nm = (gbc.get("media") or {}).get("shortName") or ""
-                    if nm and nm not in broadcasters:
+                    if nm and is_valid_brazil_broadcaster(nm) and nm not in broadcasters:
                         broadcasters.append(nm)
 
                 if not broadcasters:
-                    broadcasters = ["Disney+"]
+                    broadcasters = ["NBA League Pass"] if comp_name == "BAS NBA" else ["Disney+"]
 
                 ev_link = ""
                 for lnk in ev.get("links", []):

@@ -28,7 +28,7 @@ PID_FILE = DATA_DIR / "service.pid"
 PORT = int(os.environ.get("GRADE_PORT", "8095"))
 HOST = os.environ.get("GRADE_HOST", "0.0.0.0")
 APP_TITLE = "Central de Grade Esportiva - IBOPE Repucom"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # Serviço Windows (Nomes exclusivos)
 TASK_NAME = "GradeEsportiva_Dashboard"

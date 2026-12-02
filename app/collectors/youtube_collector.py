@@ -15,6 +15,7 @@ from typing import Dict, Any, List, Tuple
 from app.config import TIMEZONE_NAME, PROJECT_ROOT
 from app.database import get_conn, get_secret, set_secret, get_all_settings
 from app.collectors.base import build_http_session
+from app.normalizer import is_editorial_or_non_match_title
 from app.log_manager import get_logger
 
 logger = get_logger("YouTubeCollector")
@@ -217,6 +218,11 @@ def collect_youtube_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]], 
                     continue
 
                 title = snippet.get("title", "").strip()
+                allow_indiv = default_prefix.upper() in ("AUT", "MTC", "SRF", "SKT")
+                if is_editorial_or_non_match_title(title, allow_individual=allow_indiv):
+                    logger.info(f"YouTube [{cname}]: ignorado programa/debate não-partida: '{title[:70]}'")
+                    continue
+
                 events.append({
                     "DATA": dt_brt.strftime("%d/%m/%Y"),
                     "HORA": dt_brt.strftime("%H:%M"),

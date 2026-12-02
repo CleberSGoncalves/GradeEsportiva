@@ -172,3 +172,30 @@ def test_import_excel_inline_bulk_audit_templates_self_heal():
             assert "json_api" in s_after["recipe_json"]
             assert s_after["draft_recipe_json"] == ""
             assert s_after["needs_relearn"] == 0
+
+        # 5. Testa endpoint /api/events/cleanup-normalize removendo debates, RSNs EUA e corrigindo BAS
+        with get_conn() as conn:
+            conn.execute(
+                """INSERT INTO events
+                   (event_date, event_date_iso, broadcaster, event_time, home_team, away_team,
+                    championship, prefix_code, source_slug, source_name, raw_title, dedup_key,
+                    created_at, updated_at, updated_by, is_manual)
+                   VALUES
+                   ('30/11/2026','2026-11-30','CazéTV','13:54','A ÚLTIMA PROMETE! QUEM VAI ESCAPAR DO REBAIXAMENTO','',
+                    'FUT GERAL CAZÉTV','FUT','youtube_official','YouTube','A ÚLTIMA PROMETE! QUEM VAI ESCAPAR DO REBAIXAMENTO? GERAL CAZÉTV','clean_k1','2026-12-01','2026-12-01','sys',0),
+                   ('30/11/2026','2026-11-30','MavsTV','22:00','Dallas Mavericks','Boston Celtics',
+                    'BAS NBA','BAS','espn_epg','ESPN','Dallas vs Boston','clean_k2','2026-12-01','2026-12-01','sys',0),
+                   ('30/11/2026','2026-11-30','sportv','19:30','BRASIL','MÉXICO',
+                    'FUT ELIMINATÓRIAS DA COPA DO MUNDO DE BASQUETE','FUT','youtube_official','YouTube','BRASIL X MÉXICO | ELIMINATÓRIAS DA COPA DO MUNDO DE BASQUETE','clean_k3','2026-12-01','2026-12-01','sys',0)"""
+            )
+        cl = client.post("/api/events/cleanup-normalize", headers=ah)
+        assert cl.status_code == 200
+        cdata = cl.json()
+        assert cdata["removed_editorial"] >= 1
+        assert cdata["removed_foreign"] >= 1
+        assert cdata["updated"] >= 1
+        with get_conn() as conn:
+            bas_row = conn.execute("SELECT broadcaster, prefix_code, championship FROM events WHERE home_team = 'BRASIL' AND away_team = 'MÉXICO'").fetchone()
+            assert bas_row["broadcaster"] == "SporTV"
+            assert bas_row["prefix_code"] == "BAS"
+            assert bas_row["championship"].startswith("BAS ")

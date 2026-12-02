@@ -21,9 +21,66 @@ MATCH_SPLIT_RE = re.compile(
     r"\s+(?:x|X|vs\.?|VS\.?|v\.|contra)\s+",
 )
 NOISE_SEGMENTS_RE = re.compile(
-    r"\b(?:ao\s+vivo|live|transmiss[aã]o|oficial|completo|melhores\s+momentos|hd|4k|com\s+imagens|rodada\s*\d*|jogo\s*\d*|fase\s+de\s+grupos)\b",
+    r"\b(?:ao\s+vivo|live|transmiss[aã]o|oficial|completo|completa|melhores\s+momentos|hd|4k|com\s+imagens|rodada\s*\d*|jogo\s*\d*|fase\s+de\s+grupos|\d+[ªº°]\s*rodada|\d+\s*avos\s+de\s+final|oitavas\s+de\s+final|quartas\s+de\s+final|semifinal|final|20\d{2}|2\d/2\d)\b",
     re.IGNORECASE,
 )
+
+# Palavras que identificam programas de debate/noticiário/entrevista (NÃO são partidas esportivas)
+NON_EVENT_SHOW_PATTERNS = re.compile(
+    r"(?:"
+    r"\b(?:geral\s+caz[eé]tv|central\s+do\s+\w+|resenha|podcast|coletiva|entrevista|debate|"
+    r"react|pr[eé]-?jogo|p[oó]s-?jogo|an[aá]lise|bastidores|not[ií]cias|mercado\s+da\s+bola|"
+    r"giro\s+da\s+rodada|cortes|quem\s+vai\s+escapar|rebaixamento|segue\s+na\s+lideran[çc]a|"
+    r"pr[oó]ximo\s+dos\s+\d+|muito\s+mais|tudo\s+sobre|opini[aã]o|mesa\s+redonda|esporte\s+espetacular|"
+    r"globo\s+esporte|sportscenter|linha\s+de\s+passe|sele[çc][aã]o\s+sportv|t[aá]\s+na\s+[aá]rea|"
+    r"redac[aã]o\s+sportv|troca\s+de\s+passes|boleiragem|bem\s+amigos)\b"
+    r"|[?!]{1}"
+    r")",
+    re.IGNORECASE,
+)
+
+# Prioridade absoluta quando o nome da modalidade aparece explicitamente no texto
+EXPLICIT_SPORT_OVERRIDES: List[Tuple[str, str]] = [
+    ("BAS", r"\b(?:basquete|basketball|nbb|nba|wnba|lbf|euroliga|bcla)\b"),
+    ("VOP", r"\b(?:v[oô]lei\s+de\s+praia|beach\s+volley)\b"),
+    ("VOL", r"\b(?:v[oô]lei|volei|voleibol|superliga|vnl|nations\s+league\s+v[oô]lei)\b"),
+    ("FSA", r"\b(?:futsal|lnf|liga\s+nacional\s+de\s+futsal)\b"),
+    ("TMS", r"\b(?:t[eê]nis\s+de\s+mesa|table\s+tennis|wtt)\b"),
+    ("TEP", r"\b(?:beach\s+tennis|bt400)\b"),
+    ("TEN", r"\b(?:t[eê]nis|tennis|atp|wta|rio\s+open|davis\s+cup|roland\s+garros|wimbledon|us\s+open|australian\s+open)\b"),
+    ("MTC", r"\b(?:motogp|moto2|moto3|moto1000gp|motociclismo|superbike|motocross)\b"),
+    ("AUT", r"\b(?:stock\s+car|e-?stock|copa\s+truck|porsche\s+cup|f[oó]rmula\s*1|formula\s*1|\bf1\b|automobilismo|nascar|indycar|rally)\b"),
+    ("SRF", r"\b(?:surfe|surf|\bwsl\b|championship\s+tour)\b"),
+    ("SKT", r"\b(?:skate|skateboarding|\bstu\b|street\s+league)\b"),
+]
+
+
+def is_editorial_or_non_match_title(title: str, allow_individual: bool = False) -> bool:
+    """
+    Retorna True se o título for claramente programa de debate, noticiário, clickbait ou
+    frase editorial (ex: 'A ÚLTIMA PROMETE! QUEM VAI ESCAPAR DO REBAIXAMENTO'),
+    e NÃO uma transmissão de partida/evento esportivo real.
+    """
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not t:
+        return True
+    has_matchup = bool(MATCH_SPLIT_RE.search(t))
+    if has_matchup:
+        # Mesmo com 'x', descarta pré-jogo/pós-jogo/react/cortes/melhores momentos
+        if re.search(r"\b(?:pr[eé]-?jogo|p[oó]s-?jogo|react|melhores\s+momentos|cortes|gols\s+de|coletiva|an[aá]lise)\b", t, re.IGNORECASE):
+            return True
+        return False
+
+    # Sem confronto "A x B":
+    if NON_EVENT_SHOW_PATTERNS.search(t):
+        return True
+    if not allow_individual:
+        # Modalidade coletiva (futebol, basquete, vôlei, futsal) sem confronto A x B não é partida!
+        return True
+    # Mesmo em esporte individual, frase longa tipo manchete jornalística não é evento
+    if len(t.split()) > 10 and not re.search(r"\b(?:etapa|corrida|gp|grande\s+pr[eê]mio|classifica[çc][aã]o|treino|bateria|final|stock|f1|motogp|wsl|stu)\b", t, re.IGNORECASE):
+        return True
+    return False
 
 
 def strip_accents(text: str) -> str:
@@ -197,6 +254,14 @@ def infer_prefix_and_championship(
     else:
         body = comp_upper
 
+    # 1b. Prioridade absoluta para menção explícita de modalidade (evita "COPA DO MUNDO DE BASQUETE" virar FUT!)
+    full_text_raw = f"{comp_clean} {context_text}"
+    if not detected_code:
+        for exp_code, exp_pat in EXPLICIT_SPORT_OVERRIDES:
+            if exp_code in prefix_map and re.search(exp_pat, full_text_raw, re.IGNORECASE):
+                detected_code = exp_code
+                break
+
     # 2. Caso não tenha prefixo explícito, busca por palavras-chave no campeonato e no contexto
     if not detected_code:
         haystack = normalize_slug(f"{comp_clean} {context_text}")
@@ -237,11 +302,17 @@ def _beautify_competition_name(body_upper: str, prefix_code: str) -> str:
         (r"^CAMPEONATO\s+BRASILEIRO\s+S[ÉE]RIE\s+([A-D])\b.*", r"BRASILEIRO \1"),
         (r"^BRASILEIR[ÃA]O\s+(?:BETANO\s+|ASSA[ÍI]\s+|SUPERBET\s+)?S[ÉE]RIE\s+([A-D])\b.*", r"BRASILEIRO \1"),
         (r"^BRASILEIR[ÃA]O\s+S[ÉE]RIE\s+([A-D])\b.*", r"BRASILEIRO \1"),
+        (r"^CAMPEONATO\s+BRASILEIRO$", "BRASILEIRO A"),
         (r"^CAMPEONATO\s+PAULISTA\b.*", "PAULISTA"),
         (r"^PAULIST[ÃA]O\b.*", "PAULISTA"),
         (r"^CAMPEONATO\s+CARIOCA\b.*", "CARIOCA"),
         (r"^CAMPEONATO\s+MINEIRO\b.*", "MINEIRO"),
         (r"^CAMPEONATO\s+GA[ÚU]CHO\b.*", "GAUCHO"),
+        (r"^CAMPEONATO\s+ITALIANO\b.*", "ITALIANO"),
+        (r"^S[ÉE]RIE\s+A\s+ITALIANA\b.*", "ITALIANO"),
+        (r"^LALIGA\b.*", "LA LIGA"),
+        (r"^COPA\s+DO\s+MUNDO\s+SUB-?(\d+)\b.*", r"MUNDIAL SUB-\1"),
+        (r"^ELIMINAT[ÓO]RIAS\s+DA\s+COPA\s+DO\s+MUNDO\s+DE\s+BASQUETE\b.*", "ELIMINATORIAS COPA DO MUNDO"),
         (r"^COPA\s+DO\s+BRASIL\b.*", "COPA DO BRASIL"),
         (r"^COPA\s+LIBERTADORES\b.*", "LIBERTADORES"),
         (r"^CONMEBOL\s+LIBERTADORES\b.*", "LIBERTADORES"),
@@ -255,12 +326,13 @@ def _beautify_competition_name(body_upper: str, prefix_code: str) -> str:
         if re.match(pat, b):
             b = re.sub(pat, repl, b)
             break
-    # Remove ano isolado no fim apenas se o nome já é descritivo (ex: "BRASILEIRO A 2026" -> "BRASILEIRO A")
-    b = re.sub(r"\s+20\d{2}$", "", b).strip()
+    # Remove ruídos de temporada/rodada/fase no final (ex: "26/27", "13ª", "16 AVOS DE FINAL", "2026")
+    b = re.sub(r"\b(?:20\d{2}|2\d/2\d|\d+[ªº°]\s*(?:RODADA|ETAPA)?|\d+\s*AVOS\s+DE\s+FINAL|OITAVAS\s+DE\s+FINAL|QUARTAS\s+DE\s+FINAL)\b", "", b)
+    b = re.sub(r"\s+", " ", b).strip(" -|:/")
     # Se começar repetindo o prefixo
     if b.startswith(f"{prefix_code} "):
         b = b[len(prefix_code) + 1:].strip()
-    return b or "COMPETICAO OFICIAL"
+    return b[:60] or "COMPETICAO OFICIAL"
 
 
 def parse_match_title(title: str) -> Tuple[str, str, str]:

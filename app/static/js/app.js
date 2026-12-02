@@ -2114,6 +2114,19 @@ document.addEventListener("DOMContentLoaded", () => {
     openModal("modalImportExcel");
   });
   document.getElementById("btnRunImportExcel")?.addEventListener("click", runImportHistoricalExcel);
+  document.getElementById("btnCleanupNormalize")?.addEventListener("click", async () => {
+    if (!confirm("Higienizar a base agora? Isso remove programas/debates que não são partidas, emissoras regionais estrangeiras e re-normaliza prefixos e campeonatos.")) return;
+    try {
+      const res = await apiFetch("/api/events/cleanup-normalize", { method: "POST" });
+      showToast(
+        `Base higienizada! ${res.updated} corrigidos • ${res.removed_editorial} debates removidos • ${res.removed_foreign} emissoras EUA removidas • ${res.removed_dups} duplicatas fundidas.`,
+        "success"
+      );
+      refreshDashboard();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
   document.getElementById("btnOpenAuditModal")?.addEventListener("click", openAuditTrailModal);
   document.getElementById("chkShowLiveScreen")?.addEventListener("change", (e) => {
     const panel = document.getElementById("liveBrowserPanel");
