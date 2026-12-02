@@ -34,6 +34,58 @@ KNOWN_BROADCASTERS = [
     "tnt", "max", "prime video", "paramount+", "record", "sbt", "cazé", "nsports", "dazn",
 ]
 
+# Biblioteca de Templates Oficiais (1-Clique no Site Learner Studio)
+OFFICIAL_SITE_TEMPLATES: List[Dict[str, Any]] = [
+    {
+        "id": "cbv_superliga",
+        "name": "CBV — Superliga de Vôlei",
+        "url": "https://superliga.cbv.com.br/tabela",
+        "default_broadcaster": "SporTV 2",
+        "default_prefix": "VOL",
+        "instruction": "Coletar tabela oficial de jogos da Superliga Masculina e Feminina com data, horário, equipes e emissora de transmissão.",
+    },
+    {
+        "id": "lnb_nbb",
+        "name": "LNB — Novo Basquete Brasil (NBB)",
+        "url": "https://lnb.com.br/nbb/tabela-de-jogos/",
+        "default_broadcaster": "YouTube NBB",
+        "default_prefix": "BAS",
+        "instruction": "Coletar tabela de partidas do NBB com data, horário, time mandante, visitante e canal de transmissão.",
+    },
+    {
+        "id": "lnf_futsal",
+        "name": "LNF — Liga Nacional de Futsal",
+        "url": "https://ligafutsal.com.br/competicoes/tabela/",
+        "default_broadcaster": "LNF TV",
+        "default_prefix": "FSA",
+        "instruction": "Coletar partidas da Liga Nacional de Futsal com data, hora, equipes e transmissão.",
+    },
+    {
+        "id": "stock_car",
+        "name": "Stock Car Pro Series (Calendário)",
+        "url": "https://www.stockproseries.com.br/calendario",
+        "default_broadcaster": "BandSports",
+        "default_prefix": "AUT",
+        "instruction": "Coletar etapas e corridas da Stock Car com data, horário, circuito/etapa e transmissão.",
+    },
+    {
+        "id": "wsl_surf",
+        "name": "WSL — World Surf League",
+        "url": "https://www.worldsurfleague.com/events",
+        "default_broadcaster": "SporTV",
+        "default_prefix": "SRF",
+        "instruction": "Coletar eventos e etapas do circuito mundial de surfe WSL CT / Challenger com datas e local.",
+    },
+    {
+        "id": "fpf_paulista",
+        "name": "FPF — Futebol Paulista",
+        "url": "https://futebolpaulista.com.br/Competicoes/",
+        "default_broadcaster": "TNT",
+        "default_prefix": "FUT",
+        "instruction": "Coletar jogos do Campeonato Paulista com data, hora, mandante, visitante e emissora.",
+    },
+]
+
 JSON_FIELD_HINTS = {
     "DATA": ["data", "date", "startdate", "start_date", "data_jogo", "data_realizacao", "day", "datetime", "scheduled_at", "timestamp", "dia"],
     "HORA": ["hora", "time", "horario", "hora_jogo", "hora_realizacao", "start_time", "starttime", "kickoff"],
@@ -476,6 +528,7 @@ def learn_site(
     http_html = ""
     direct_json = None
     xhr_captured: List[Dict[str, Any]] = []
+    screenshot_b64 = ""
     used_playwright = False
     used_headless = True
     page_title = ""
@@ -538,13 +591,14 @@ def learn_site(
         if evs and (best_eval is None or len(evs) > len(best_eval["events"])):
             best_eval = {"label": label, "recipe": rec, "events": evs, "pjson": pjson, "phtml": phtml}
 
-    # 3. Se não achou eventos (provável SPA/JS dinâmico) OU o usuário pediu modo visual, aciona Playwright + XHR Sniffer!
+    # 3. Se não achou eventos (provável SPA/JS dinâmico) OU o usuário pediu modo visual, aciona Playwright + XHR Sniffer + Screenshot!
     pw_html = http_html
     if direct_json is None and (best_eval is None or len(best_eval["events"]) == 0 or force_visible):
         pw_res = fetch_page_with_playwright(
             clean_url,
             headless_override=(False if force_visible else None),
             capture_xhr=True,
+            capture_screenshot=True,
             wait_ms=2200,
         )
         if pw_res["success"]:
@@ -553,6 +607,7 @@ def learn_site(
             pw_html = pw_res["html"]
             page_title = pw_res["title"] or page_title
             xhr_captured = pw_res["xhr_json"]
+            screenshot_b64 = pw_res.get("screenshot_b64", "")
 
             # Analisa APIs XHR/JSON interceptadas!
             for x in xhr_captured:
@@ -676,6 +731,7 @@ def learn_site(
             "success": False,
             "page_title": page_title,
             "discovered_apis": discovered_apis,
+            "screenshot_b64": screenshot_b64,
             "used_playwright": used_playwright,
             "used_headless": used_headless,
             "used_ai": used_ai,
@@ -728,6 +784,7 @@ def learn_site(
         "preview_events": events[:40],
         "total_extracted": len(events),
         "discovered_apis": discovered_apis,
+        "screenshot_b64": screenshot_b64,
         "used_playwright": used_playwright,
         "used_headless": used_headless,
         "used_ai": used_ai,

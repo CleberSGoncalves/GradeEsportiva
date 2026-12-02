@@ -213,6 +213,107 @@ def append_events_to_bytes(existing_xlsx_bytes: bytes, events: List[Dict[str, An
     return out.getvalue(), stats
 
 
+def import_events_from_excel_bytes(xlsx_bytes: bytes, actor: str = "import") -> Dict[str, Any]:
+    """
+    Importa uma planilha histórica Pasta1.xlsx para o banco SQLite, normalizando as
+    6 colunas canônicas, bloqueando duplicatas e registrando auditoria.
+    """
+    from app.database import get_conn, record_event_audit
+    from app.normalizer import normalize_event_record
+
+    wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+    ws = wb.active
+
+    # Detecta índices das 6 colunas pelo cabeçalho ou usa padrão A..F (0..5)
+    col_map = {"DATA": 0, "EMISSORA": 1, "HORA": 2, "TIME CASA": 3, "TIME VISITANTE": 4, "CAMPEONATO": 5}
+    first_vals = [str(ws.cell(row=1, column=c).value or "").strip().upper() for c in range(1, min(ws.max_column, 12) + 1)]
+    has_header = any(h in first_vals for h in ("DATA", "EMISSORA", "TIME CASA", "CAMPEONATO"))
+    if has_header:
+        for idx, h in enumerate(first_vals):
+            if "DATA" in h:
+                col_map["DATA"] = idx
+            elif "EMISSORA" in h or "CANAL" in h:
+                col_map["EMISSORA"] = idx
+            elif "HORA" in h:
+                col_map["HORA"] = idx
+            elif "CASA" in h or "MANDANTE" in h:
+                col_map["TIME CASA"] = idx
+            elif "VISITANTE" in h:
+                col_map["TIME VISITANTE"] = idx
+            elif "CAMPEONATO" in h or "COMPET" in h:
+                col_map["CAMPEONATO"] = idx
+
+    start_row = 2 if has_header else 1
+    imported = 0
+    duplicates_skipped = 0
+    invalid_rows = 0
+    total_read = 0
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with get_conn() as conn:
+        for r in range(start_row, ws.max_row + 1):
+            row_vals = [ws.cell(row=r, column=c).value for c in range(1, max(col_map.values()) + 2)]
+            if not any(v is not None and str(v).strip() != "" for v in row_vals):
+                continue
+            total_read += 1
+
+            raw_date = _cell_to_date_str(row_vals[col_map["DATA"]]) if col_map["DATA"] < len(row_vals) else ""
+            raw_bc = str(row_vals[col_map["EMISSORA"]] or "").strip() if col_map["EMISSORA"] < len(row_vals) else ""
+            raw_time = _cell_to_time_str(row_vals[col_map["HORA"]]) if col_map["HORA"] < len(row_vals) else ""
+            raw_home = str(row_vals[col_map["TIME CASA"]] or "").strip() if col_map["TIME CASA"] < len(row_vals) else ""
+            raw_away = str(row_vals[col_map["TIME VISITANTE"]] or "").strip() if col_map["TIME VISITANTE"] < len(row_vals) else ""
+            raw_comp = str(row_vals[col_map["CAMPEONATO"]] or "").strip() if col_map["CAMPEONATO"] < len(row_vals) else ""
+
+            norm = normalize_event_record(
+                {
+                    "DATA": raw_date,
+                    "EMISSORA": raw_bc,
+                    "HORA": raw_time,
+                    "TIME CASA": raw_home,
+                    "TIME VISITANTE": raw_away,
+                    "CAMPEONATO": raw_comp,
+                },
+                source_slug="excel_import",
+                source_name="Importação Excel",
+            )
+            if not norm:
+                invalid_rows += 1
+                continue
+
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO events
+                   (event_date, event_date_iso, broadcaster, event_time, home_team, away_team,
+                    championship, prefix_code, source_slug, source_name, source_url, raw_title,
+                    dedup_key, confirmed_sources, confirmed_count, is_reviewed, is_manual,
+                    created_at, updated_at, updated_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'excel_import', 'Importação Excel', '', ?, ?, '["Importação Excel"]', 1, 1, 0, ?, ?, ?)""",
+                (
+                    norm["event_date"], norm["event_date_iso"], norm["broadcaster"], norm["event_time"],
+                    norm["home_team"], norm["away_team"], norm["championship"], norm["prefix_code"],
+                    norm["raw_title"], norm["dedup_key"], now, now, actor,
+                ),
+            )
+            if cur.rowcount > 0:
+                imported += 1
+            else:
+                duplicates_skipped += 1
+
+        record_event_audit(
+            conn, None, "import_excel", actor,
+            f"Importação histórica Excel: +{imported} importados, {duplicates_skipped} duplicatas ignoradas, {invalid_rows} inválidos.",
+            {}, {"imported": imported, "duplicates_skipped": duplicates_skipped, "invalid_rows": invalid_rows},
+        )
+
+    logger.info(f"Importação Excel por {actor}: +{imported} novos, {duplicates_skipped} duplicatas, {invalid_rows} inválidos.")
+    return {
+        "imported": imported,
+        "duplicates_skipped": duplicates_skipped,
+        "invalid_rows": invalid_rows,
+        "total_rows_read": total_read,
+        "sheet_name": ws.title,
+    }
+
+
 def validate_master_excel_path(file_path: str) -> Dict[str, Any]:
     """Testa acesso de leitura/escrita e estrutura das 6 colunas em um arquivo Pasta1.xlsx."""
     if not file_path or not file_path.strip():

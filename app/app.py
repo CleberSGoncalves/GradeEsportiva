@@ -29,7 +29,7 @@ from app.config import (
     CANONICAL_COLUMNS, load_version_info,
 )
 from app.database import (
-    init_database, get_conn, get_all_settings, update_settings, mask_secret,
+    init_database, get_conn, get_all_settings, update_settings, mask_secret, record_event_audit,
 )
 from app.auth import (
     ensure_default_admin, authenticate_user, create_session, revoke_session,
@@ -41,18 +41,19 @@ from app.ldap_manager import (
 from app.normalizer import normalize_event_record
 from app.excel_exporter import (
     build_canonical_workbook_bytes, append_events_to_file,
-    append_events_to_bytes, validate_master_excel_path,
+    append_events_to_bytes, validate_master_excel_path, import_events_from_excel_bytes,
 )
 from app.gemini_client import (
     set_gemini_key, test_gemini_connection, get_ai_usage_summary,
 )
+from app.collectors.base import get_live_browser_frame
 from app.collectors.youtube_collector import (
     get_youtube_api_key, set_youtube_api_key, test_youtube_api_key,
 )
 from app.collectors.orchestrator import (
     start_collection_async, run_collection_sync, get_live_job_status, default_target_date_iso,
 )
-from app.site_learner import learn_site
+from app.site_learner import learn_site, OFFICIAL_SITE_TEMPLATES
 from app.scheduler_service import start_scheduler, stop_scheduler, reconfigure_scheduler, get_scheduler_status
 from app.log_manager import setup_logging, get_logger, read_logs, clear_logs
 from app.updater import (
@@ -162,8 +163,22 @@ class EventPayload(BaseModel):
 
 class CollectRunRequest(BaseModel):
     target_date: Optional[str] = None
+    target_date_end: Optional[str] = None
     source_slugs: Optional[List[str]] = None
     sync: bool = False
+
+
+class BulkEventsRequest(BaseModel):
+    action: str  # mark_reviewed | mark_pending | update_fields | delete
+    ids: List[int]
+    broadcaster: Optional[str] = None
+    championship: Optional[str] = None
+    prefix_code: Optional[str] = None
+
+
+class InlineEventPatchRequest(BaseModel):
+    field: str
+    value: Any
 
 
 class SiteLearnRequest(BaseModel):
@@ -352,6 +367,7 @@ def _query_events(
     col_away: Optional[str] = None,
     col_championship: Optional[str] = None,
     col_source: Optional[str] = None,
+    only_pending: bool = False,
 ) -> Dict[str, Any]:
     clauses = ["1=1"]
     params: List[Any] = []
@@ -407,6 +423,8 @@ def _query_events(
         clauses.append("(source_name LIKE ? OR source_slug LIKE ?)")
         sv = f"%{col_source.strip()}%"
         params.extend([sv, sv])
+    if only_pending:
+        clauses.append("is_reviewed = 0")
 
     direction = "DESC" if (sort_dir or "").lower() == "desc" else "ASC"
     if sort_by and sort_by in ALLOWED_SORT_COLUMNS:
@@ -515,6 +533,9 @@ def api_dashboard_summary(
             "sources_healthy": len(ok_sources),
             "sources_relearn": sum(1 for s in active_sources if s.get("needs_relearn")),
             "duplicates_blocked": int(dup_sum or 0),
+            "reviewed_count": sum(1 for e in events if e.get("is_reviewed")),
+            "pending_count": sum(1 for e in events if not e.get("is_reviewed")),
+            "cross_confirmed_count": sum(1 for e in events if int(e.get("confirmed_count") or 1) >= 2),
         },
         "charts": {
             "top_broadcasters": [{"label": k, "count": v} for k, v in top_broadcasters],
@@ -552,6 +573,7 @@ def api_list_events(
     col_away: Optional[str] = None,
     col_championship: Optional[str] = None,
     col_source: Optional[str] = None,
+    only_pending: bool = False,
     limit: int = Query(default=500, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
     user: Dict[str, Any] = Depends(get_current_user),
@@ -561,6 +583,7 @@ def api_list_events(
         sort_by=sort_by, sort_dir=sort_dir,
         col_date=col_date, col_broadcaster=col_broadcaster, col_time=col_time,
         col_home=col_home, col_away=col_away, col_championship=col_championship, col_source=col_source,
+        only_pending=only_pending,
     )
     return {"success": True, **data}
 
@@ -602,6 +625,11 @@ def api_create_event(payload: EventPayload, user: Dict[str, Any] = Depends(requi
             ),
         )
         created = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        record_event_audit(
+            conn, cur.lastrowid, "create", user["username"],
+            f"Evento manual criado: {norm['home_team']} x {norm['away_team']} ({norm['broadcaster']})",
+            {}, dict(created),
+        )
     logger.info(f"Evento manual #{cur.lastrowid} criado por {user['username']}: {norm['home_team']} x {norm['away_team']} ({norm['broadcaster']}).")
     return {"success": True, "event": dict(created)}
 
@@ -645,16 +673,178 @@ def api_update_event(event_id: int, payload: EventPayload, user: Dict[str, Any] 
             ),
         )
         updated = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        record_event_audit(
+            conn, event_id, "update", user["username"],
+            f"Evento #{event_id} editado: {norm['home_team']} ({norm['broadcaster']} {norm['event_time']})",
+            dict(existing), dict(updated),
+        )
     logger.info(f"Evento #{event_id} atualizado por {user['username']}.")
     return {"success": True, "event": dict(updated)}
+
+
+@app.patch("/api/events/{event_id}/inline")
+def api_inline_patch_event(event_id: int, req: InlineEventPatchRequest, user: Dict[str, Any] = Depends(require_operator)):
+    allowed = {"event_time", "broadcaster", "home_team", "away_team", "championship", "is_reviewed", "event_date"}
+    if req.field not in allowed:
+        raise HTTPException(status_code=400, detail=f"Campo '{req.field}' não suportado para edição inline.")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Evento não encontrado.")
+        ex_d = dict(existing)
+
+        if req.field == "is_reviewed":
+            val_int = 1 if bool(req.value) else 0
+            conn.execute(
+                "UPDATE events SET is_reviewed = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (val_int, now, user["username"], event_id),
+            )
+            updated = dict(conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone())
+            record_event_audit(
+                conn, event_id, "review_toggle", user["username"],
+                f"Evento #{event_id} marcado como {'Conferido' if val_int else 'Pendente'}",
+                {"is_reviewed": ex_d["is_reviewed"]}, {"is_reviewed": val_int},
+            )
+            return {"success": True, "event": updated}
+
+        merged = {
+            "DATA": req.value if req.field == "event_date" else ex_d["event_date"],
+            "HORA": req.value if req.field == "event_time" else ex_d["event_time"],
+            "EMISSORA": req.value if req.field == "broadcaster" else ex_d["broadcaster"],
+            "TIME CASA": req.value if req.field == "home_team" else ex_d["home_team"],
+            "TIME VISITANTE": req.value if req.field == "away_team" else ex_d["away_team"],
+            "CAMPEONATO": req.value if req.field == "championship" else ex_d["championship"],
+        }
+        norm = normalize_event_record(merged)
+        if not norm:
+            raise HTTPException(status_code=400, detail="Valor inválido para o campo.")
+
+        conflict = conn.execute("SELECT id FROM events WHERE dedup_key = ? AND id != ?", (norm["dedup_key"], event_id)).fetchone()
+        if conflict:
+            raise HTTPException(status_code=409, detail="Alteração gera duplicata com outro evento já existente.")
+
+        conn.execute(
+            """UPDATE events
+               SET event_date = ?, event_date_iso = ?, broadcaster = ?, event_time = ?,
+                   home_team = ?, away_team = ?, championship = ?, prefix_code = ?,
+                   dedup_key = ?, is_reviewed = 1, updated_at = ?, updated_by = ?
+               WHERE id = ?""",
+            (
+                norm["event_date"], norm["event_date_iso"], norm["broadcaster"], norm["event_time"],
+                norm["home_team"], norm["away_team"], norm["championship"], norm["prefix_code"],
+                norm["dedup_key"], now, user["username"], event_id,
+            ),
+        )
+        updated = dict(conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone())
+        record_event_audit(
+            conn, event_id, "inline_edit", user["username"],
+            f"Edição inline em #{event_id} ({req.field}): '{ex_d.get(req.field)}' -> '{updated.get(req.field)}'",
+            {req.field: ex_d.get(req.field)}, {req.field: updated.get(req.field)},
+        )
+    return {"success": True, "event": updated}
+
+
+@app.post("/api/events/bulk")
+def api_bulk_events(req: BulkEventsRequest, user: Dict[str, Any] = Depends(require_operator)):
+    if not req.ids:
+        raise HTTPException(status_code=400, detail="Selecione ao menos um evento.")
+    ids = [int(i) for i in req.ids]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    affected = 0
+
+    with get_conn() as conn:
+        if req.action in ("mark_reviewed", "mark_pending"):
+            val = 1 if req.action == "mark_reviewed" else 0
+            ph = ",".join("?" for _ in ids)
+            cur = conn.execute(
+                f"UPDATE events SET is_reviewed = ?, updated_at = ?, updated_by = ? WHERE id IN ({ph})",
+                [val, now, user["username"]] + ids,
+            )
+            affected = cur.rowcount
+            record_event_audit(
+                conn, None, req.action, user["username"],
+                f"Ação em lote ({'Conferido' if val else 'Pendente'}) aplicada a {affected} evento(s).",
+                {"ids": ids}, {"is_reviewed": val},
+            )
+        elif req.action == "delete":
+            ph = ",".join("?" for _ in ids)
+            cur = conn.execute(f"DELETE FROM events WHERE id IN ({ph})", ids)
+            affected = cur.rowcount
+            record_event_audit(
+                conn, None, "bulk_delete", user["username"],
+                f"Exclusão em lote de {affected} evento(s).",
+                {"ids": ids}, {},
+            )
+        elif req.action == "update_fields":
+            for eid in ids:
+                row = conn.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
+                if not row:
+                    continue
+                d = dict(row)
+                new_bc = req.broadcaster.strip() if req.broadcaster and req.broadcaster.strip() else d["broadcaster"]
+                new_comp = req.championship.strip() if req.championship and req.championship.strip() else d["championship"]
+                if req.prefix_code and req.prefix_code.strip():
+                    pcode = req.prefix_code.strip().upper()
+                    body = new_comp.split(" ", 1)[1] if " " in new_comp else new_comp
+                    new_comp = f"{pcode} {body}"
+                norm = normalize_event_record({
+                    "DATA": d["event_date"], "HORA": d["event_time"], "EMISSORA": new_bc,
+                    "TIME CASA": d["home_team"], "TIME VISITANTE": d["away_team"], "CAMPEONATO": new_comp,
+                })
+                if not norm:
+                    continue
+                conflict = conn.execute("SELECT id FROM events WHERE dedup_key = ? AND id != ?", (norm["dedup_key"], eid)).fetchone()
+                if conflict:
+                    continue
+                conn.execute(
+                    """UPDATE events
+                       SET broadcaster = ?, championship = ?, prefix_code = ?, dedup_key = ?,
+                           updated_at = ?, updated_by = ?
+                       WHERE id = ?""",
+                    (norm["broadcaster"], norm["championship"], norm["prefix_code"], norm["dedup_key"], now, user["username"], eid),
+                )
+                affected += 1
+            record_event_audit(
+                conn, None, "bulk_update", user["username"],
+                f"Atualização em lote aplicada a {affected} evento(s).",
+                {"ids": ids}, {"broadcaster": req.broadcaster, "prefix_code": req.prefix_code, "championship": req.championship},
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Ação em lote inválida.")
+
+    logger.info(f"Ação em lote '{req.action}' por {user['username']}: {affected} evento(s) afetados.")
+    return {"success": True, "affected": affected}
+
+
+@app.get("/api/audit/events")
+def api_event_audit_history(limit: int = Query(default=60, ge=1, le=300), user: Dict[str, Any] = Depends(get_current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM event_audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["before"] = json.loads(d.get("before_json") or "{}")
+            d["after"] = json.loads(d.get("after_json") or "{}")
+        except Exception:
+            d["before"], d["after"] = {}, {}
+        out.append(d)
+    return {"success": True, "audits": out}
 
 
 @app.delete("/api/events/{event_id}")
 def api_delete_event(event_id: int, user: Dict[str, Any] = Depends(require_operator)):
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
-        if cur.rowcount == 0:
+        existing = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        if not existing:
             raise HTTPException(status_code=404, detail="Evento não encontrado.")
+        conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+        record_event_audit(
+            conn, event_id, "delete", user["username"],
+            f"Evento #{event_id} excluído: {existing['home_team']} ({existing['broadcaster']} {existing['event_date']})",
+            dict(existing), {},
+        )
     logger.info(f"Evento #{event_id} excluído por {user['username']}.")
     return {"success": True}
 
@@ -664,9 +854,11 @@ def api_delete_event(event_id: int, user: Dict[str, Any] = Depends(require_opera
 @app.post("/api/collect/run")
 def api_run_collection(req: CollectRunRequest, user: Dict[str, Any] = Depends(require_operator)):
     target_date = req.target_date or default_target_date_iso()
+    target_date_end = req.target_date_end or target_date
     if req.sync:
         res = run_collection_sync(
             target_date_iso=target_date,
+            target_date_end_iso=target_date_end,
             source_slugs=req.source_slugs,
             trigger_type="manual",
             triggered_by=user["username"],
@@ -674,11 +866,17 @@ def api_run_collection(req: CollectRunRequest, user: Dict[str, Any] = Depends(re
         return {"success": True, "job_id": res.get("id"), "job": res}
     job_id = start_collection_async(
         target_date_iso=target_date,
+        target_date_end_iso=target_date_end,
         source_slugs=req.source_slugs,
         trigger_type="manual",
         triggered_by=user["username"],
     )
-    return {"success": True, "job_id": job_id, "target_date": target_date}
+    return {"success": True, "job_id": job_id, "target_date": target_date, "target_date_end": target_date_end}
+
+
+@app.get("/api/browser/live-frame")
+def api_browser_live_frame(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"success": True, **get_live_browser_frame()}
 
 
 @app.get("/api/collect/status/{job_id}")
@@ -829,6 +1027,40 @@ def api_validate_excel_path(body: Dict[str, Any], user: Dict[str, Any] = Depends
     return validate_master_excel_path(body.get("file_path", ""))
 
 
+@app.post("/api/export/excel-selected")
+def api_export_excel_selected(body: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)):
+    ids = [int(i) for i in (body.get("ids") or [])]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Nenhum evento selecionado para exportar.")
+    ph = ",".join("?" for _ in ids)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM events WHERE id IN ({ph}) ORDER BY event_date_iso DESC, event_time ASC",
+            ids,
+        ).fetchall()
+    xlsx_bytes = build_canonical_workbook_bytes([dict(r) for r in rows])
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="Grade_Esportiva_Selecionados.xlsx"'},
+    )
+
+
+@app.post("/api/import/excel")
+async def api_import_excel(
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(require_operator),
+):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Envie uma planilha Excel válida (.xlsx).")
+    raw = await file.read()
+    try:
+        stats = import_events_from_excel_bytes(raw, actor=user["username"])
+        return {"success": True, **stats}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Falha ao importar planilha Excel: {exc}")
+
+
 # --- Fontes Oficiais & Site Learner Studio ---
 
 @app.get("/api/sources")
@@ -901,6 +1133,33 @@ def api_test_source(source_id: int, body: Dict[str, Any] = {}, user: Dict[str, A
         triggered_by=user["username"],
     )
     return {"success": True, "job": job}
+
+
+@app.get("/api/site-learner/templates")
+def api_site_learner_templates(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"success": True, "templates": OFFICIAL_SITE_TEMPLATES}
+
+
+@app.post("/api/sources/{source_id}/approve-draft")
+def api_approve_draft_recipe(source_id: int, user: Dict[str, Any] = Depends(require_operator)):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        src = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Fonte não encontrada.")
+        draft = (src["draft_recipe_json"] or "").strip()
+        if not draft:
+            raise HTTPException(status_code=400, detail="Esta fonte não possui receita auto-curada pendente.")
+        conn.execute(
+            """UPDATE sources
+               SET recipe_json = ?, draft_recipe_json = '', draft_preview_count = 0,
+                   draft_created_at = '', needs_relearn = 0, consecutive_failures = 0,
+                   last_status = 'ok', last_error = '', updated_at = ?
+               WHERE id = ?""",
+            (draft, now, source_id),
+        )
+    logger.info(f"Receita auto-curada aprovada por {user['username']} para fonte '{src['name']}'.")
+    return {"success": True, "message": f"Receita auto-curada aplicada à fonte '{src['name']}'!"}
 
 
 @app.post("/api/site-learner/analyze")

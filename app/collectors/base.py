@@ -1,12 +1,19 @@
 # app/collectors/base.py
 """
-Infraestrutura base para conectores oficiais e execução Playwright controlada.
-Respeita rigorosamente a configuração 'headless_mode' (habilitada por padrão),
-com bloqueio opcional de imagens/fontes/mídia e captura de chamadas XHR/Fetch JSON.
+Infraestrutura base para conectores oficiais, Playwright controlado e
+Monitor Visual do Robô (Live Screen Stream).
+- Respeita rigorosamente 'headless_mode' (habilitado por padrão).
+- Quando 'headless_mode=False' (Modo Visual) ou 'capture_screenshot=True':
+  1. Tenta abrir Chromium visível na sessão local (com assets visuais carregados para legibilidade).
+  2. Captura frames JPEG em tempo real da tela do robô para streaming direto no Dashboard Web
+     (funciona de qualquer computador da rede interna e contorna limitações de Sessão 0 do Windows!).
 """
+import base64
 import time
 import json
+import threading
 import requests
+from datetime import datetime
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from typing import Dict, Any, List, Optional
@@ -15,6 +22,46 @@ from app.database import get_all_settings
 from app.log_manager import get_logger
 
 logger = get_logger("CollectorBase")
+
+_LIVE_LOCK = threading.Lock()
+_LIVE_BROWSER_FRAME: Dict[str, Any] = {
+    "active": False,
+    "url": "",
+    "title": "",
+    "step": "Aguardando execução...",
+    "used_headless": True,
+    "timestamp": "",
+    "screenshot_b64": "",
+    "seq": 0,
+}
+
+
+def update_live_browser_frame(
+    active: bool,
+    url: str = "",
+    title: str = "",
+    step: str = "",
+    used_headless: bool = True,
+    screenshot_bytes: Optional[bytes] = None,
+) -> None:
+    with _LIVE_LOCK:
+        _LIVE_BROWSER_FRAME["active"] = active
+        if url:
+            _LIVE_BROWSER_FRAME["url"] = url
+        if title:
+            _LIVE_BROWSER_FRAME["title"] = title
+        if step:
+            _LIVE_BROWSER_FRAME["step"] = step
+        _LIVE_BROWSER_FRAME["used_headless"] = used_headless
+        _LIVE_BROWSER_FRAME["timestamp"] = datetime.now().strftime("%H:%M:%S")
+        if screenshot_bytes:
+            _LIVE_BROWSER_FRAME["screenshot_b64"] = base64.b64encode(screenshot_bytes).decode("ascii")
+        _LIVE_BROWSER_FRAME["seq"] += 1
+
+
+def get_live_browser_frame() -> Dict[str, Any]:
+    with _LIVE_LOCK:
+        return dict(_LIVE_BROWSER_FRAME)
 
 
 def build_http_session(timeout_sec: Optional[int] = None, max_retries: Optional[int] = None) -> requests.Session:
@@ -47,32 +94,31 @@ def fetch_page_with_playwright(
     headless_override: Optional[bool] = None,
     block_heavy_override: Optional[bool] = None,
     capture_xhr: bool = False,
+    capture_screenshot: bool = False,
     pre_actions: Optional[List[Dict[str, Any]]] = None,
     wait_ms: int = 1800,
     timeout_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Abre uma URL usando Playwright Chromium respeitando a flag headless_mode.
-    Retorna:
-      {
-        "success": bool,
-        "final_url": str,
-        "title": str,
-        "html": str,
-        "xhr_json": [ { "url": str, "status": int, "data": any } ],
-        "used_headless": bool,
-        "latency_ms": int,
-        "error": str,
-      }
+    Em modo visual (headless=False) ou capture_screenshot=True, captura frames JPEG
+    para o Monitor Visual Ao Vivo no Dashboard e preview no Site Learner.
     """
     settings = get_all_settings()
     headless = bool(settings.get("headless_mode", True) if headless_override is None else headless_override)
-    block_heavy = bool(settings.get("block_heavy_assets", True) if block_heavy_override is None else block_heavy_override)
+    visual_requested = (not headless) or capture_screenshot
+    # Em modo visual, não bloqueia imagens/fontes para que a tela fique legível para o operador
+    if block_heavy_override is not None:
+        block_heavy = bool(block_heavy_override)
+    else:
+        block_heavy = bool(settings.get("block_heavy_assets", True)) and not visual_requested
+
     timeout_ms = int((timeout_sec or settings.get("request_timeout_sec", 30)) * 1000)
     ua = settings.get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
 
     t0 = time.time()
     xhr_captured: List[Dict[str, Any]] = []
+    final_screenshot_b64 = ""
 
     try:
         from playwright.sync_api import sync_playwright
@@ -83,23 +129,29 @@ def fetch_page_with_playwright(
             "title": "",
             "html": "",
             "xhr_json": [],
+            "screenshot_b64": "",
             "used_headless": headless,
             "latency_ms": 0,
             "error": "Playwright não está instalado. Execute: pip install playwright && playwright install chromium",
         }
 
     used_headless = headless
+    update_live_browser_frame(active=True, url=url, step=f"Abrindo navegador em {url[:65]}...", used_headless=headless)
+
     try:
         with sync_playwright() as p:
+            launch_args = ["--disable-blink-features=AutomationControlled"]
+            if not headless:
+                launch_args.append("--start-maximized")
             try:
-                browser = p.chromium.launch(headless=headless, args=["--disable-blink-features=AutomationControlled"])
+                browser = p.chromium.launch(headless=headless, args=launch_args)
             except Exception as launch_err:
                 if not headless:
                     logger.warning(
-                        f"Navegador visível não pôde abrir nesta sessão ({launch_err}); aplicando fallback headless=True."
+                        f"Janela gráfica indisponível nesta sessão Windows ({launch_err}); mantendo captura visual ao vivo via headless."
                     )
                     used_headless = True
-                    browser = p.chromium.launch(headless=True)
+                    browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
                 else:
                     raise
 
@@ -107,7 +159,7 @@ def fetch_page_with_playwright(
                 user_agent=ua,
                 locale="pt-BR",
                 timezone_id="America/Sao_Paulo",
-                viewport={"width": 1366, "height": 860},
+                viewport={"width": 1280, "height": 780},
             )
             page = context.new_page()
 
@@ -128,7 +180,7 @@ def fetch_page_with_playwright(
                         ctype = (response.headers.get("content-type") or "").lower()
                         rurl = response.url
                         if "json" in ctype or rurl.endswith(".json"):
-                            if len(xhr_captured) >= 25:
+                            if len(xhr_captured) >= 30:
                                 return
                             body_text = response.text()
                             if body_text and len(body_text) <= 2_500_000:
@@ -144,6 +196,17 @@ def fetch_page_with_playwright(
                 page.on("response", _on_response)
 
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            if visual_requested:
+                try:
+                    shot1 = page.screenshot(type="jpeg", quality=62)
+                    update_live_browser_frame(
+                        active=True, url=page.url, title=page.title(),
+                        step="Página carregada — aguardando dados dinâmicos...",
+                        used_headless=used_headless, screenshot_bytes=shot1,
+                    )
+                except Exception:
+                    pass
+
             try:
                 page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
             except Exception:
@@ -174,27 +237,44 @@ def fetch_page_with_playwright(
             html = page.content()
             title = page.title()
             final_url = page.url
+
+            if visual_requested:
+                try:
+                    shot_final = page.screenshot(type="jpeg", quality=68)
+                    final_screenshot_b64 = base64.b64encode(shot_final).decode("ascii")
+                    update_live_browser_frame(
+                        active=True, url=final_url, title=title,
+                        step=f"Extração concluída ({len(xhr_captured)} APIs XHR capturadas)",
+                        used_headless=used_headless, screenshot_bytes=shot_final,
+                    )
+                except Exception:
+                    pass
+
             context.close()
             browser.close()
 
+        update_live_browser_frame(active=False, url=final_url, title=title, step="Navegador encerrado.", used_headless=used_headless)
         return {
             "success": True,
             "final_url": final_url,
             "title": title,
             "html": html,
             "xhr_json": xhr_captured,
+            "screenshot_b64": final_screenshot_b64,
             "used_headless": used_headless,
             "latency_ms": int((time.time() - t0) * 1000),
             "error": "",
         }
     except Exception as exc:
         logger.error(f"Erro Playwright ao acessar {url}: {exc}")
+        update_live_browser_frame(active=False, url=url, step=f"Erro: {str(exc)[:100]}", used_headless=used_headless)
         return {
             "success": False,
             "final_url": url,
             "title": "",
             "html": "",
             "xhr_json": xhr_captured,
+            "screenshot_b64": final_screenshot_b64,
             "used_headless": used_headless,
             "latency_ms": int((time.time() - t0) * 1000),
             "error": str(exc),

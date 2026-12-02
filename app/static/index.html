@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Central de Grade Esportiva — IBOPE Repucom</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=1.0.3">
+  <link rel="stylesheet" href="/static/css/style.css?v=1.1.0">
 </head>
 <body>
 
@@ -99,6 +99,8 @@
           <div class="action-group">
             <button id="btnOpenCollectModal" class="btn btn-primary">▶ Coletar Agora</button>
             <button id="btnOpenNewEvent" class="btn btn-ghost">+ Novo Evento</button>
+            <button id="btnOpenImportExcel" class="btn btn-ghost">📤 Importar Pasta1.xlsx</button>
+            <button id="btnOpenAuditModal" class="btn btn-ghost">📜 Auditoria</button>
             <button id="btnOpenExportModal" class="btn btn-success">📥 Exportar Excel (.xlsx)</button>
           </div>
         </div>
@@ -152,15 +154,34 @@
           </div>
         </div>
 
-        <!-- TABELA CANÔNICA (6 COLUNAS DO BLUEPRINT) -->
+        <!-- TABELA CANÔNICA (6 COLUNAS DO BLUEPRINT + CONFERÊNCIA + LOTE) -->
         <div class="card">
           <div class="card-header">
-            <div class="card-title">📋 Grade Canônica de Eventos Esportivos <span id="tableCountBadge" class="badge badge-info">0 registros</span></div>
+            <div class="card-title">
+              📋 Grade Canônica de Eventos Esportivos
+              <span id="tableCountBadge" class="badge badge-info">0 registros</span>
+              <span id="reviewProgressBadge" class="badge badge-ok" title="Progresso de conferência no período">0/0 conferidos</span>
+            </div>
             <div class="action-group">
+              <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer; color:#fde68a;">
+                <input type="checkbox" id="filterOnlyPending"> Somente pendentes
+              </label>
               <select id="filterBroadcaster"><option value="ALL">Todas Emissoras</option></select>
               <select id="filterPrefix"><option value="ALL">Todas Modalidades</option></select>
-              <input type="text" id="filterSearch" placeholder="Buscar time, campeonato, canal..." style="min-width:220px;">
+              <input type="text" id="filterSearch" placeholder="Buscar time, campeonato, canal..." style="min-width:200px;">
               <button id="btnClearFilters" class="btn btn-ghost btn-sm">Limpar</button>
+            </div>
+          </div>
+
+          <!-- BARRA DE AÇÕES EM LOTE -->
+          <div id="bulkActionBar" class="bulk-bar hidden">
+            <span style="font-weight:700; color:#fff; font-size:12.5px;"><span id="bulkSelectedCount">0</span> evento(s) selecionado(s)</span>
+            <div class="action-group">
+              <button id="btnBulkReview" class="btn btn-success btn-sm">✓ Marcar Conferido</button>
+              <button id="btnBulkPending" class="btn btn-ghost btn-sm">↺ Pendente</button>
+              <button id="btnBulkEdit" class="btn btn-cyan btn-sm">✏️ Alterar Emissora / Prefixo</button>
+              <button id="btnBulkExport" class="btn btn-primary btn-sm">📥 Exportar Selecionados</button>
+              <button id="btnBulkDelete" class="btn btn-danger btn-sm">🗑 Excluir</button>
             </div>
           </div>
 
@@ -168,16 +189,18 @@
             <table id="eventsGridTable">
               <thead>
                 <tr>
+                  <th style="width:34px; text-align:center;"><input type="checkbox" id="chkSelectAll" title="Selecionar todos visíveis"></th>
                   <th class="sortable" data-sort="event_date" title="Clique para ordenar por Data">DATA<span class="sort-ind">⇅</span></th>
                   <th class="sortable" data-sort="broadcaster" title="Clique para ordenar por Emissora">EMISSORA<span class="sort-ind">⇅</span></th>
                   <th class="sortable" data-sort="event_time" title="Clique para ordenar por Horário">HORA<span class="sort-ind">⇅</span></th>
                   <th class="sortable" data-sort="home_team" title="Clique para ordenar por Time Casa">TIME CASA<span class="sort-ind">⇅</span></th>
                   <th class="sortable" data-sort="away_team" title="Clique para ordenar por Time Visitante">TIME VISITANTE<span class="sort-ind">⇅</span></th>
                   <th class="sortable" data-sort="championship" title="Clique para ordenar por Campeonato">CAMPEONATO<span class="sort-ind">⇅</span></th>
-                  <th class="sortable" data-sort="source_name" title="Clique para ordenar por Fonte Oficial">FONTE OFICIAL<span class="sort-ind">⇅</span></th>
+                  <th class="sortable" data-sort="source_name" title="Clique para ordenar por Fonte Oficial">FONTE / STATUS<span class="sort-ind">⇅</span></th>
                   <th style="width:92px;">AÇÕES</th>
                 </tr>
                 <tr class="grid-filter-row">
+                  <th></th>
                   <th><input type="text" id="colFilterDate" class="col-filter-input" data-col="col_date" placeholder="DD/MM..."></th>
                   <th><input type="text" id="colFilterBroadcaster" class="col-filter-input" data-col="col_broadcaster" list="dlBroadcasters" placeholder="Emissora..."></th>
                   <th><input type="text" id="colFilterTime" class="col-filter-input" data-col="col_time" placeholder="HH:MM..."></th>
@@ -189,12 +212,15 @@
                 </tr>
               </thead>
               <tbody id="eventsTableBody">
-                <tr><td colspan="8" class="empty-state">Carregando grade esportiva...</td></tr>
+                <tr><td colspan="9" class="empty-state">Carregando grade esportiva...</td></tr>
               </tbody>
             </table>
             <datalist id="dlBroadcasters"></datalist>
             <datalist id="dlChampionships"></datalist>
             <datalist id="dlSources"></datalist>
+          </div>
+          <div style="font-size:11px; color:var(--text-muted); margin-top:6px;">
+            💡 Dica: dê <strong>duplo clique</strong> em qualquer célula de Emissora, Hora, Time ou Campeonato para editar inline rapidamente (<code>Enter</code> salva, <code>Esc</code> cancela).
           </div>
         </div>
       </section>
@@ -214,6 +240,11 @@
               </p>
             </div>
             <span id="learnerAiModePill" class="status-pill blue">Modo Híbrido: Local + IA</span>
+          </div>
+
+          <div style="margin-bottom:8px;">
+            <span style="font-size:11.5px; font-weight:700; color:#93c5fd; display:block; margin-bottom:5px;">⚡ Templates Oficiais (1-Clique):</span>
+            <div id="learnerTemplatesBar" class="templates-bar"></div>
           </div>
 
           <div class="form-row">
@@ -279,6 +310,11 @@
             <div id="learnerApisBox" class="hidden" style="margin-bottom:12px;">
               <div style="font-size:11.5px; font-weight:700; color:#93c5fd; margin-bottom:4px;">🔎 APIs JSON / XHR Detectadas na Página:</div>
               <div id="learnerApisList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+            </div>
+
+            <div id="learnerScreenshotBox" class="live-screen-box hidden" style="margin-bottom:12px;">
+              <div style="font-size:11.5px; font-weight:700; color:#38bdf8; margin-bottom:6px;">📸 Preview Visual Capturado pelo Robô (Playwright):</div>
+              <img id="learnerScreenshotImg" class="live-screen-img" alt="Captura visual do site">
             </div>
 
             <div class="table-wrap" style="max-height:240px; overflow-y:auto; margin-bottom:12px;">
@@ -720,20 +756,26 @@
     </main>
   </div>
 
-  <!-- MODAL: COLETAR AGORA -->
+  <!-- MODAL: COLETAR AGORA (COM BACKFILL & MONITOR VISUAL DO ROBÔ) -->
   <div id="modalCollect" class="modal-backdrop hidden">
-    <div class="modal-box">
+    <div class="modal-box" style="max-width:680px;">
       <div class="modal-header">
         <h3>▶ Executar Coleta de Eventos Oficiais</h3>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalCollect')">✕</button>
+        <button class="btn btn-ghost btn-sm" onclick="closeCollectModal()">✕</button>
       </div>
-      <div class="form-group">
-        <label for="collectTargetDate">Data-Alvo dos Eventos (padrão D-1 / Ontem)</label>
-        <input type="date" id="collectTargetDate">
+      <div class="form-row">
+        <div class="form-group">
+          <label for="collectTargetDate">Data Inicial (padrão D-1 / Ontem)</label>
+          <input type="date" id="collectTargetDate">
+        </div>
+        <div class="form-group">
+          <label for="collectTargetDateEnd">Data Final (Backfill — opcional, até 14 dias)</label>
+          <input type="date" id="collectTargetDateEnd">
+        </div>
       </div>
       <div class="form-group">
         <label>Fontes Oficiais para Coletar</label>
-        <div id="collectSourcesChecklist" style="display:flex; flex-direction:column; gap:6px; max-height:180px; overflow-y:auto; padding:8px; background:rgba(10,14,23,0.7); border-radius:8px;"></div>
+        <div id="collectSourcesChecklist" style="display:flex; flex-direction:column; gap:6px; max-height:160px; overflow-y:auto; padding:8px; background:rgba(10,14,23,0.7); border-radius:8px;"></div>
       </div>
 
       <div id="collectProgressArea" class="hidden" style="margin:12px 0;">
@@ -742,12 +784,86 @@
           <span id="collectProgressPct">0%</span>
         </div>
         <div class="progress-bar-track"><div id="collectProgressFill" class="progress-bar-fill" style="width:0%"></div></div>
-        <div id="collectProgressDetails" style="font-size:11.5px; color:var(--text-secondary);"></div>
+        <div id="collectProgressDetails" style="font-size:11.5px; color:var(--text-secondary); max-height:110px; overflow-y:auto;"></div>
       </div>
 
+      <!-- MONITOR VISUAL DO ROBÔ AO VIVO (funciona mesmo pela rede / Serviço Windows!) -->
+      <div id="liveBrowserPanel" class="live-screen-box hidden">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; font-size:11.5px;">
+          <span style="color:#38bdf8; font-weight:700;">👁️ Monitor Visual do Robô (Ao Vivo)</span>
+          <span id="liveBrowserStep" style="color:var(--text-muted);">Aguardando navegador...</span>
+        </div>
+        <div id="liveBrowserUrl" style="font-size:11px; color:#93c5fd; margin-bottom:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+        <img id="liveBrowserImg" class="live-screen-img hidden" alt="Tela ao vivo do Playwright">
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px; flex-wrap:wrap;">
+        <label style="font-size:12px; display:inline-flex; align-items:center; gap:6px; cursor:pointer; color:#93c5fd;">
+          <input type="checkbox" id="chkShowLiveScreen"> 👁️ Exibir Monitor Visual do Robô aqui
+        </label>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-ghost" onclick="closeCollectModal()">Fechar</button>
+          <button id="btnStartCollect" class="btn btn-primary">▶ Iniciar Coleta Agora</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: IMPORTAR PLANILHA HISTÓRICA (Pasta1.xlsx) -->
+  <div id="modalImportExcel" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>📤 Importar Planilha Histórica (Pasta1.xlsx)</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalImportExcel')">✕</button>
+      </div>
+      <p style="font-size:12.5px; color:var(--text-secondary); margin-bottom:12px;">
+        Importe seu histórico atual da <code>Pasta1.xlsx</code> para dentro do banco da Grade Esportiva. Todas as linhas são normalizadas nas 6 colunas canônicas com bloqueio automático de duplicatas.
+      </p>
+      <div class="form-group">
+        <label for="importExcelFile">Selecione o arquivo .xlsx</label>
+        <input type="file" id="importExcelFile" accept=".xlsx">
+      </div>
+      <div id="importExcelResult" class="hidden" style="margin:10px 0; padding:10px; border-radius:8px; background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.35); font-size:12.5px;"></div>
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
-        <button class="btn btn-ghost" onclick="closeModal('modalCollect')">Fechar</button>
-        <button id="btnStartCollect" class="btn btn-primary">▶ Iniciar Coleta Agora</button>
+        <button class="btn btn-ghost" onclick="closeModal('modalImportExcel')">Fechar</button>
+        <button id="btnRunImportExcel" class="btn btn-success">📤 Importar Agora</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EDIÇÃO EM LOTE -->
+  <div id="modalBulkEdit" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>✏️ Alterar Eventos Selecionados em Lote</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalBulkEdit')">✕</button>
+      </div>
+      <p style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">Preencha apenas os campos que deseja alterar nos eventos marcados (campos vazios não serão modificados).</p>
+      <div class="form-group"><label>Nova Emissora (opcional)</label><input type="text" id="bulkNewBroadcaster" placeholder="ex: SporTV, Premiere, CazéTV"></div>
+      <div class="form-group"><label>Novo Prefixo de Modalidade (opcional)</label><select id="bulkNewPrefix"><option value="">Manter atual</option></select></div>
+      <div class="form-group"><label>Novo Campeonato completo (opcional)</label><input type="text" id="bulkNewChampionship" placeholder="ex: FUT BRASILEIRO A"></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+        <button class="btn btn-ghost" onclick="closeModal('modalBulkEdit')">Cancelar</button>
+        <button id="btnConfirmBulkEdit" class="btn btn-primary">💾 Aplicar em Lote</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: HISTÓRICO DE AUDITORIA (ANTES -> DEPOIS) -->
+  <div id="modalAudit" class="modal-backdrop hidden">
+    <div class="modal-box" style="max-width:780px;">
+      <div class="modal-header">
+        <h3>📜 Trilha de Auditoria de Alterações da Grade</h3>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalAudit')">✕</button>
+      </div>
+      <div class="table-wrap" style="max-height:420px; overflow-y:auto;">
+        <table>
+          <thead><tr><th>DATA/HORA</th><th>USUÁRIO</th><th>AÇÃO</th><th>DETALHES (ANTES → DEPOIS)</th></tr></thead>
+          <tbody id="auditTableBody"><tr><td colspan="4" class="empty-state">Carregando auditoria...</td></tr></tbody>
+        </table>
+      </div>
+      <div style="display:flex; justify-content:flex-end; margin-top:12px;">
+        <button class="btn btn-ghost" onclick="closeModal('modalAudit')">Fechar</button>
       </div>
     </div>
   </div>
@@ -867,6 +983,6 @@
   <!-- TOASTS -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/app.js?v=1.0.3"></script>
+  <script src="/static/js/app.js?v=1.1.0"></script>
 </body>
 </html>

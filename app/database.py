@@ -142,10 +142,10 @@ DEFAULT_SOURCES: List[Dict[str, Any]] = [
         "slug": "cbf_official",
         "name": "CBF / DCO — Competições Oficiais",
         "source_type": "cbf_api",
-        "url": "https://www.cbf.com.br/futebol-brasileiro/competicoes",
+        "url": "https://www.cbf.com.br/futebol-brasileiro/tabelas/campeonato-brasileiro/serie-a",
         "default_broadcaster": "",
         "default_prefix": "FUT",
-        "description": "Séries A, B, C, D e Copa do Brasil diretamente dos feeds oficiais da CBF com emissora de transmissão.",
+        "description": "Séries A, B, C, D e Copa do Brasil diretamente da API oficial /api/cbf/jogos da CBF.",
         "is_official": 1,
         "is_builtin": 1,
         "is_active": 1,
@@ -155,10 +155,10 @@ DEFAULT_SOURCES: List[Dict[str, Any]] = [
         "slug": "globo_epg",
         "name": "Grade EPG Globo (SporTV / Premiere / ge)",
         "source_type": "globo_epg",
-        "url": "https://ge.globo.com/programacao/",
+        "url": "https://ge.globo.com/agenda/",
         "default_broadcaster": "SporTV",
         "default_prefix": "",
-        "description": "Grade oficial de transmissões dos canais SporTV, Premiere e Globo via JSON feed com fallback Playwright headless.",
+        "description": "Agenda oficial de transmissões dos canais SporTV, Premiere e Globo via ge.globo.com/agenda com fallback Playwright.",
         "is_official": 1,
         "is_builtin": 1,
         "is_active": 1,
@@ -355,6 +355,36 @@ def init_database() -> None:
             )
         """)
 
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS event_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER,
+                action TEXT NOT NULL,
+                actor_username TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                before_json TEXT DEFAULT '{}',
+                after_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON event_audit_log(created_at DESC)")
+
+        # Migrações seguras de colunas novas para bancos já existentes (v1.0 -> v1.1)
+        _ensure_column(cur, "events", "confirmed_sources", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(cur, "events", "confirmed_count", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(cur, "sources", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sources", "draft_recipe_json", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(cur, "sources", "draft_preview_count", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sources", "draft_created_at", "TEXT NOT NULL DEFAULT ''")
+
+        # Atualiza URLs migradas dos conectores nativos calibrados (Globo Agenda / CBF)
+        cur.execute(
+            "UPDATE sources SET url = 'https://ge.globo.com/agenda/' WHERE slug = 'globo_epg' AND url LIKE '%ge.globo.com/programacao%'"
+        )
+        cur.execute(
+            "UPDATE sources SET url = 'https://www.cbf.com.br/futebol-brasileiro/tabelas/campeonato-brasileiro/serie-a' WHERE slug = 'cbf_official' AND url LIKE '%cbf.com.br/futebol-brasileiro/competicoes%'"
+        )
+
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         # Seed settings
@@ -411,6 +441,37 @@ def init_database() -> None:
                     now, now,
                 ),
             )
+
+
+def _ensure_column(cur: sqlite3.Cursor, table: str, column: str, col_def: str) -> None:
+    cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
+def record_event_audit(
+    conn: sqlite3.Connection,
+    event_id: Optional[int],
+    action: str,
+    actor_username: str,
+    summary: str,
+    before_obj: Optional[Dict[str, Any]] = None,
+    after_obj: Optional[Dict[str, Any]] = None,
+) -> None:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        """INSERT INTO event_audit_log (event_id, action, actor_username, summary, before_json, after_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            event_id,
+            action,
+            actor_username or "system",
+            summary[:400],
+            json.dumps(before_obj or {}, ensure_ascii=False),
+            json.dumps(after_obj or {}, ensure_ascii=False),
+            now,
+        ),
+    )
 
 
 def get_all_settings() -> Dict[str, Any]:

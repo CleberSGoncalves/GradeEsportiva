@@ -629,6 +629,89 @@ tr.grid-filter-row th {
   background: rgba(16, 185, 129, 0.08) !important;
 }
 
+/* Bulk Action Bar & Review Progress */
+.bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: rgba(37, 99, 235, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.review-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.review-pill.done { background: rgba(16, 185, 129, 0.16); color: #34d399; border-color: rgba(16, 185, 129, 0.35); }
+.review-pill.pending { background: rgba(245, 158, 11, 0.14); color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); }
+
+.editable-cell {
+  cursor: cell;
+  position: relative;
+}
+.editable-cell:hover {
+  outline: 1px dashed rgba(96, 165, 250, 0.55);
+  outline-offset: -2px;
+}
+.inline-edit-input {
+  width: 100%;
+  min-width: 75px;
+  padding: 3px 6px !important;
+  font-size: 12px !important;
+}
+
+/* Templates 1-Clique & Live Robot Screen */
+.templates-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.template-chip {
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  color: #cbd5e1;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.template-chip:hover {
+  background: rgba(37, 99, 235, 0.28);
+  border-color: #60a5fa;
+  color: #fff;
+}
+
+.live-screen-box {
+  background: #04070d;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: 10px;
+  padding: 10px;
+  margin-top: 10px;
+}
+.live-screen-img {
+  width: 100%;
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #0b1120;
+  display: block;
+}
+
 tbody td {
   padding: 9px 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.04);

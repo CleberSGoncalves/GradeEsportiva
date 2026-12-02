@@ -148,9 +148,29 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.click("#btnClearColFilters")
             page.wait_for_selector("#eventsTableBody >> text=São Paulo", timeout=4000)
 
-            # 4. Aba 2: Fontes & Site Learner Studio
+            # 3c. Valida Seleção em Lote, Auditoria e Modal Coletar com Backfill + Monitor Visual
+            page.locator(".row-select-chk").first.check()
+            page.wait_for_selector("#bulkActionBar:not(.hidden)", timeout=4000)
+            page.click("#btnBulkReview")
+            page.wait_for_timeout(300)
+
+            page.click("#btnOpenAuditModal")
+            page.wait_for_selector("#modalAudit:not(.hidden)", timeout=5000)
+            page.wait_for_selector("#auditTableBody tr", timeout=5000)
+            page.locator("#modalAudit button:has-text('Fechar')").click()
+
+            page.click("#btnOpenCollectModal")
+            page.wait_for_selector("#collectTargetDateEnd", timeout=4000)
+            page.check("#chkShowLiveScreen")
+            page.wait_for_selector("#liveBrowserPanel:not(.hidden)", timeout=4000)
+            page.locator("#modalCollect button:has-text('Fechar')").click()
+
+            # 4. Aba 2: Fontes & Site Learner Studio (Templates 1-Clique + aprendizado real)
             page.click("button[data-tab='sources']")
             page.wait_for_selector("#tab-sources:not(.hidden)")
+            page.wait_for_selector(".template-chip", timeout=5000)
+            page.locator(".template-chip").first.click()
+            assert page.locator("#learnerUrl").input_value().startswith("http")
             page.fill("#learnerUrl", mock_url)
             page.fill("#learnerName", "Stock Car Oficial E2E")
             page.fill("#learnerInstruction", "Coletar corridas da Stock Car")

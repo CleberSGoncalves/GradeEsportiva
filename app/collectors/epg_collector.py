@@ -1,9 +1,11 @@
 # app/collectors/epg_collector.py
 """
 Conector 3 (Oficial): Grades EPG de TV Fechada e Streaming.
-  - Globo EPG: SporTV, SporTV 2, SporTV 3, Premiere e Globo (ge.globo.com/programacao + JSON feeds)
-  - ESPN / Disney+ EPG: API pública oficial de programação/placares ESPN Brasil + fallback Playwright headless.
-Prioriza 100% requisições JSON diretas; utiliza Playwright (headless conforme configuração) apenas quando necessário.
+  - Globo Agenda Oficial (https://ge.globo.com/agenda/): extrai window.dataSportsSchedule
+    com confrontos oficiais e liveWatchSources (SporTV, Premiere, Globo, Ge TV, CazéTV, Prime Video, etc.).
+  - ESPN / Disney+ Oficial: consome feeds JSON oficiais ESPN por liga/modalidade com emissoras reais.
+Respeita headless_mode: quando headless_mode=False (Modo Visual), navega via Playwright
+capturando frames ao vivo para o Monitor Visual do Dashboard.
 """
 import re
 import json
@@ -21,7 +23,11 @@ from app.log_manager import get_logger
 logger = get_logger("EPGCollector")
 BRT = ZoneInfo(TIMEZONE_NAME)
 
-# Endpoints JSON públicos oficiais da ESPN por liga (retornam broadcasts/emissoras reais!)
+NON_BROADCASTER_LABELS = {
+    "cartola", "cartola fc", "cartola express", "apostas", "betano", "superbet",
+    "ingressos", "tempo real", "acompanhe", "ge.globo tempo real",
+}
+
 ESPN_SCOREBOARD_FEEDS = [
     ("FUT BRASILEIRO A", "https://site.api.espn.com/apis/site/v2/sports/soccer/bra.1/scoreboard"),
     ("FUT BRASILEIRO B", "https://site.api.espn.com/apis/site/v2/sports/soccer/bra.2/scoreboard"),
@@ -31,21 +37,178 @@ ESPN_SCOREBOARD_FEEDS = [
     ("FUT CHAMPIONS LEAGUE", "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/scoreboard"),
     ("FUT PREMIER LEAGUE", "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard"),
     ("FUT LA LIGA", "https://site.api.espn.com/apis/site/v2/sports/soccer/esp.1/scoreboard"),
+    ("FUT ITALIANO", "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1/scoreboard"),
+    ("FUT BUNDESLIGA", "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.1/scoreboard"),
+    ("FUT FRANCES", "https://site.api.espn.com/apis/site/v2/sports/soccer/fra.1/scoreboard"),
     ("BAS NBA", "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"),
     ("TEN ATP", "https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard"),
     ("AUT FORMULA 1", "https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard"),
 ]
 
 
+def _parse_ge_agenda_html(html: str, target_date_iso: str, source_url: str) -> List[Dict[str, Any]]:
+    """
+    Extrai os jogos e transmissões oficiais (liveWatchSources) de window.dataSportsSchedule
+    embutido na página oficial https://ge.globo.com/agenda/.
+    """
+    if not html:
+        return []
+    found: List[Dict[str, Any]] = []
+    idx = html.find("window.dataSportsSchedule")
+    if idx < 0:
+        return []
+    sport_idx = html.find("sport:", idx)
+    if sport_idx < 0:
+        return []
+    brace_idx = html.find("{", sport_idx)
+    if brace_idx < 0:
+        return []
+
+    try:
+        sport_obj, _ = json.JSONDecoder().raw_decode(html, brace_idx)
+    except Exception as exc:
+        logger.warning(f"Falha ao decodificar window.dataSportsSchedule do ge.globo: {exc}")
+        return []
+
+    day_block = sport_obj.get(target_date_iso)
+    if not isinstance(day_block, dict):
+        return []
+
+    dt_br = datetime.strptime(target_date_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+
+    for champ_item in day_block.get("championshipsAgenda", []):
+        champ_info = champ_item.get("championship") or {}
+        champ_name = str(champ_info.get("name") or "").strip()
+        champ_url = str(champ_info.get("url") or source_url).strip()
+
+        ev_list = (
+            list(champ_item.get("past") or [])
+            + list(champ_item.get("now") or [])
+            + list(champ_item.get("future") or [])
+        )
+        for ev in ev_list:
+            m = ev.get("match") or {}
+            if not isinstance(m, dict):
+                continue
+            c1 = m.get("firstContestant") or {}
+            c2 = m.get("secondContestant") or {}
+            home = str(c1.get("popularName") or c1.get("name") or "").strip()
+            away = str(c2.get("popularName") or c2.get("name") or "").strip()
+            if not home:
+                continue
+
+            start_date = str(m.get("startDate") or target_date_iso)
+            if start_date and start_date != target_date_iso:
+                continue
+            start_hour = str(m.get("startHour") or "00:00")[:5]
+
+            # Emissoras oficiais de transmissão (liveWatchSources)
+            channels: List[str] = []
+            for src in (m.get("liveWatchSources") or []):
+                nm = str(src.get("name") or "").strip()
+                if not nm or nm.lower() in NON_BROADCASTER_LABELS:
+                    continue
+                if nm.lower() == "globoplay":
+                    # Só inclui Globoplay se nenhum canal linear Globo (Globo/SporTV/Premiere) já estiver presente
+                    continue
+                if nm not in channels:
+                    channels.append(nm)
+
+            # Se sobrou apenas globoplay em liveWatchSources, inclui Globoplay
+            if not channels:
+                for src in (m.get("liveWatchSources") or []):
+                    nm = str(src.get("name") or "").strip()
+                    if nm and nm.lower() not in NON_BROADCASTER_LABELS:
+                        channels.append(nm)
+                        break
+
+            transm_obj = m.get("transmission")
+            if not channels and isinstance(transm_obj, dict) and transm_obj.get("name"):
+                channels.append(str(transm_obj["name"]).strip())
+
+            if not channels:
+                channels = ["ge.globo"]
+
+            ev_url = str((ev.get("editorialData") or {}).get("url") or champ_url or source_url)
+
+            for bc in channels:
+                found.append({
+                    "DATA": dt_br,
+                    "HORA": start_hour,
+                    "EMISSORA": bc,
+                    "TIME CASA": home,
+                    "TIME VISITANTE": away,
+                    "CAMPEONATO": champ_name,
+                    "raw_title": f"{home} x {away} - {champ_name}".strip(" -"),
+                    "source_url": ev_url,
+                })
+
+    return found
+
+
+def collect_globo_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Coleta agenda esportiva oficial Globo / SporTV / Premiere / ge via https://ge.globo.com/agenda/.
+    Em modo visual (headless_mode=False), usa Playwright para exibir a navegação ao vivo no Monitor Visual.
+    """
+    settings = get_all_settings()
+    timeout = int(settings.get("request_timeout_sec", 30))
+    visual_mode = not bool(settings.get("headless_mode", True))
+    agenda_url = "https://ge.globo.com/agenda/"
+
+    events: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    if not visual_mode:
+        try:
+            sess = build_http_session(timeout_sec=timeout)
+            resp = sess.get(agenda_url, timeout=min(timeout, 15))
+            if resp.status_code == 200:
+                events = _parse_ge_agenda_html(resp.text, target_date_iso, agenda_url)
+        except Exception as exc:
+            logger.warning(f"Globo Agenda HTTP direto falhou ({exc}); acionando Playwright...")
+
+    # Modo visual ativo OU HTTP direto não retornou eventos (ex.: data fora da janela SSR) -> Playwright!
+    if visual_mode or not events:
+        try:
+            res = fetch_page_with_playwright(
+                agenda_url,
+                capture_xhr=True,
+                capture_screenshot=visual_mode,
+                wait_ms=2200,
+            )
+            if res["success"]:
+                pw_events = _parse_ge_agenda_html(res["html"], target_date_iso, res["final_url"])
+                if pw_events:
+                    events = pw_events
+                elif not events:
+                    events = _parse_generic_epg_html(res["html"], target_date_iso, "SporTV", res["final_url"])
+            elif res.get("error"):
+                warnings.append(f"Globo Agenda Playwright: {res['error']}")
+        except Exception as exc:
+            warnings.append(f"Globo Agenda erro: {exc}")
+
+    logger.info(f"Globo / SporTV / Premiere Agenda: {len(events)} eventos coletados para {target_date_iso}.")
+    return events, warnings
+
+
 def collect_espn_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Coleta grade esportiva oficial ESPN / Disney+ via JSON APIs oficiais da ESPN."""
     settings = get_all_settings()
     timeout = int(settings.get("request_timeout_sec", 30))
+    visual_mode = not bool(settings.get("headless_mode", True))
     sess = build_http_session(timeout_sec=timeout)
 
     date_compact = target_date_iso.replace("-", "")
     events: List[Dict[str, Any]] = []
     warnings: List[str] = []
+
+    if visual_mode:
+        # Em modo visual, mostra rapidamente a página de programação ESPN no Monitor Visual do Robô
+        try:
+            fetch_page_with_playwright("https://www.espn.com.br/programacao", capture_screenshot=True, wait_ms=1500)
+        except Exception:
+            pass
 
     for comp_name, base_url in ESPN_SCOREBOARD_FEEDS:
         try:
@@ -80,7 +243,6 @@ def collect_espn_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]],
                 if not home_team:
                     home_team = ev.get("shortName") or ev.get("name") or ""
 
-                # Extrai emissoras oficiais registradas na transmissão
                 broadcasters: List[str] = []
                 for bc in comp_obj.get("broadcasts", []):
                     for nm in bc.get("names", []):
@@ -114,127 +276,8 @@ def collect_espn_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]],
         except Exception as exc:
             logger.warning(f"ESPN feed [{comp_name}] erro: {exc}")
 
-    # Fallback opcional na página de programação ESPN Brasil via Playwright caso feeds JSON retornem vazio
-    if not events:
-        try:
-            res = fetch_page_with_playwright("https://www.espn.com.br/programacao", capture_xhr=True, wait_ms=2000)
-            if res["success"]:
-                events.extend(_parse_generic_epg_html(res["html"], target_date_iso, "ESPN", res["final_url"]))
-        except Exception as exc:
-            warnings.append(f"ESPN Playwright fallback: {exc}")
-
     logger.info(f"ESPN / Disney+ EPG: {len(events)} eventos coletados para {target_date_iso}.")
     return events, warnings
-
-
-def collect_globo_epg_events(target_date_iso: str) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """
-    Coleta grade oficial Globo / SporTV / Premiere via feeds JSON oficiais da Globo (grade)
-    com fallback automático para Playwright (ge.globo.com/programacao).
-    """
-    settings = get_all_settings()
-    timeout = int(settings.get("request_timeout_sec", 30))
-    sess = build_http_session(timeout_sec=timeout)
-
-    dt = datetime.strptime(target_date_iso, "%Y-%m-%d")
-    target_date_br = dt.strftime("%d/%m/%Y")
-    events: List[Dict[str, Any]] = []
-    warnings: List[str] = []
-
-    # 1. API JSON oficial da agenda esportiva ge.globo (quando acessível)
-    globo_endpoints = [
-        f"https://api.globoesporte.globo.com/agenda/jogos/{target_date_iso}",
-        f"https://ge.globo.com/programacao/",
-    ]
-
-    for url in globo_endpoints:
-        try:
-            resp = sess.get(url, timeout=min(timeout, 14))
-            if resp.status_code != 200:
-                continue
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if "json" in ctype:
-                events.extend(_parse_globo_json(resp.json(), target_date_br, target_date_iso, url))
-                if events:
-                    break
-            else:
-                events.extend(_parse_generic_epg_html(resp.text, target_date_iso, "SporTV", url))
-                if events:
-                    break
-        except Exception as exc:
-            logger.warning(f"Globo EPG endpoint {url} indisponível: {exc}")
-
-    # 2. Fallback Playwright (headless conforme configuração) se HTML estático não trouxe eventos
-    if not events:
-        try:
-            res = fetch_page_with_playwright(
-                "https://ge.globo.com/programacao/",
-                capture_xhr=True,
-                wait_ms=2200,
-            )
-            if res["success"]:
-                for x in res.get("xhr_json", []):
-                    events.extend(_parse_globo_json(x.get("data"), target_date_br, target_date_iso, x.get("url", res["final_url"])))
-                if not events:
-                    events.extend(_parse_generic_epg_html(res["html"], target_date_iso, "SporTV", res["final_url"]))
-            elif res.get("error"):
-                warnings.append(f"Globo EPG Playwright: {res['error']}")
-        except Exception as exc:
-            warnings.append(f"Globo EPG fallback erro: {exc}")
-
-    logger.info(f"Globo / SporTV / Premiere EPG: {len(events)} eventos coletados para {target_date_iso}.")
-    return events, warnings
-
-
-def _parse_globo_json(data: Any, target_date_br: str, target_date_iso: str, source_url: str) -> List[Dict[str, Any]]:
-    found: List[Dict[str, Any]] = []
-
-    def _walk(node: Any):
-        if isinstance(node, list):
-            for item in node:
-                _walk(item)
-        elif isinstance(node, dict):
-            equipes = node.get("equipes") or {}
-            mandante = (equipes.get("mandante") or {}).get("nome_popular") if isinstance(equipes, dict) else None
-            visitante = (equipes.get("visitante") or {}).get("nome_popular") if isinstance(equipes, dict) else None
-            hora = node.get("hora_realizacao") or node.get("horario") or ""
-            data_r = str(node.get("data_realizacao") or node.get("data") or "")
-            if mandante and visitante and (not data_r or target_date_iso in data_r or target_date_br in data_r):
-                comp = ""
-                if isinstance(node.get("campeonato"), dict):
-                    comp = node["campeonato"].get("nome") or ""
-                elif isinstance(node.get("campeonato"), str):
-                    comp = node["campeonato"]
-                transm = node.get("transmissao") or node.get("canais") or []
-                channels = []
-                if isinstance(transm, list):
-                    for t in transm:
-                        cname = t.get("nome") if isinstance(t, dict) else str(t)
-                        if cname:
-                            channels.append(cname)
-                elif isinstance(transm, dict) and transm.get("nome"):
-                    channels.append(transm["nome"])
-                elif isinstance(transm, str) and transm.strip():
-                    channels.append(transm.strip())
-                if not channels:
-                    channels = ["SporTV"]
-                for ch in channels:
-                    found.append({
-                        "DATA": target_date_br,
-                        "HORA": str(hora)[:5] if hora else "00:00",
-                        "EMISSORA": ch,
-                        "TIME CASA": str(mandante).strip(),
-                        "TIME VISITANTE": str(visitante).strip(),
-                        "CAMPEONATO": comp,
-                        "source_url": source_url,
-                    })
-                return
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    _walk(v)
-
-    _walk(data)
-    return found
 
 
 def _parse_generic_epg_html(html: str, target_date_iso: str, default_broadcaster: str, source_url: str) -> List[Dict[str, Any]]:
@@ -245,7 +288,6 @@ def _parse_generic_epg_html(html: str, target_date_iso: str, default_broadcaster
     target_date_br = dt.strftime("%d/%m/%Y")
     soup = BeautifulSoup(html, "html.parser")
 
-    # Tenta JSON-LD primeiro
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             j = json.loads(script.string or "{}")
@@ -263,31 +305,4 @@ def _parse_generic_epg_html(html: str, target_date_iso: str, default_broadcaster
                         })
         except Exception:
             continue
-
-    if found:
-        return found
-
-    # Fallback: cards/linhas contendo horário HH:MM e confronto "A x B"
-    for elem in soup.select("tr, article, li, [class*='program'], [class*='event'], [class*='match']"):
-        txt = " ".join(elem.get_text(" ", strip=True).split())
-        if len(txt) < 12 or len(txt) > 280:
-            continue
-        m_time = re.search(r"\b(\d{2}:\d{2})\b", txt)
-        m_match = re.search(r"([A-Za-zÀ-ÿ0-9 .'-]{2,36})\s+(?:x|X|vs\.?)\s+([A-Za-zÀ-ÿ0-9 .'-]{2,36})", txt)
-        if m_time and m_match:
-            bc = default_broadcaster
-            for known in ("SporTV 3", "SporTV 2", "SporTV", "Premiere", "Globo", "ESPN 4", "ESPN 3", "ESPN 2", "ESPN", "Disney+"):
-                if known.lower() in txt.lower():
-                    bc = known
-                    break
-            found.append({
-                "DATA": target_date_br,
-                "HORA": m_time.group(1),
-                "EMISSORA": bc,
-                "TIME CASA": m_match.group(1).strip(),
-                "TIME VISITANTE": m_match.group(2).strip(),
-                "CAMPEONATO": "",
-                "raw_title": txt[:180],
-                "source_url": source_url,
-            })
     return found

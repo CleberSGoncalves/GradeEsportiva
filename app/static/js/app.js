@@ -11,6 +11,7 @@ const STATE = {
   prefixColors: {},
   sources: [],
   events: [],
+  selectedIds: new Set(),
   sortBy: "",
   sortDir: "asc",
   colFilters: {
@@ -22,10 +23,14 @@ const STATE = {
     col_championship: "",
     col_source: "",
   },
+  onlyPending: false,
   settings: null,
+  headlessMode: true,
   learnerLastResult: null,
   learnerEditSourceId: null,
+  siteTemplates: [],
   logTimer: null,
+  liveScreenTimer: null,
 };
 
 // --- Utilitários ---
@@ -166,12 +171,14 @@ function enterApp() {
   const isViewer = STATE.user.role === "visualizador";
   document.getElementById("btnOpenCollectModal").classList.toggle("hidden", isViewer);
   document.getElementById("btnOpenNewEvent").classList.toggle("hidden", isViewer);
+  document.getElementById("btnOpenImportExcel")?.classList.toggle("hidden", isViewer);
   document.getElementById("btnClearLogs").classList.toggle("hidden", !isAdmin);
 
   applyDatePreset("d1", false);
   loadPrefixes().then(() => {
     refreshDashboard();
     loadSources();
+    loadSiteTemplates();
   });
   checkSystemUpdates(true);
 }
@@ -375,6 +382,7 @@ async function loadPrefixes() {
     populateSelect("filterPrefix", "Todas Modalidades");
     populateSelect("learnerPrefix", "Detectar automaticamente");
     populateSelect("ytNewPrefix", "Prefixo auto");
+    populateSelect("bulkNewPrefix", "Manter atual");
   } catch (_) {}
 }
 
@@ -413,6 +421,7 @@ function renderDashboardSummary(data) {
   document.getElementById("kpiNextRunSub").textContent = `Próx. rotina: ${nextStr}`;
   document.getElementById("navScheduleBadge").textContent = sch.enabled ? `⏰ ${sch.schedule_time} BRT` : "⏸ Agendador OFF";
 
+  STATE.headlessMode = !!data.headless_mode;
   const hBadge = document.getElementById("navHeadlessBadge");
   if (data.headless_mode) {
     hBadge.className = "status-pill green";
@@ -420,6 +429,14 @@ function renderDashboardSummary(data) {
   } else {
     hBadge.className = "status-pill amber";
     hBadge.textContent = "👁️ Navegador Visível";
+  }
+
+  const revBadge = document.getElementById("reviewProgressBadge");
+  if (revBadge) {
+    const rev = k.reviewed_count ?? 0;
+    const tot = k.period_events ?? 0;
+    const pct = tot > 0 ? Math.round((rev / tot) * 100) : 0;
+    revBadge.textContent = `${rev}/${tot} conferidos (${pct}%)`;
   }
 
   // Atualiza select de emissoras
@@ -616,6 +633,81 @@ function clearColumnFiltersAndSort() {
   renderEventsGrid();
 }
 
+function updateBulkBar() {
+  const bar = document.getElementById("bulkActionBar");
+  const cnt = STATE.selectedIds.size;
+  const isViewer = STATE.user?.role === "visualizador";
+  if (!bar) return;
+  bar.classList.toggle("hidden", cnt === 0 || isViewer);
+  const cntEl = document.getElementById("bulkSelectedCount");
+  if (cntEl) cntEl.textContent = String(cnt);
+}
+
+window.toggleRowSelect = function (id, checked) {
+  if (checked) STATE.selectedIds.add(id);
+  else STATE.selectedIds.delete(id);
+  updateBulkBar();
+};
+
+window.toggleEventReviewedQuick = async function (id, nextVal) {
+  try {
+    await apiFetch(`/api/events/${id}/inline`, {
+      method: "PATCH",
+      body: JSON.stringify({ field: "is_reviewed", value: nextVal }),
+    });
+    const ev = STATE.events.find((e) => e.id === id);
+    if (ev) ev.is_reviewed = nextVal ? 1 : 0;
+    renderEventsGrid();
+    refreshDashboard();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.startInlineEdit = function (td, id, field, rawVal) {
+  if (STATE.user?.role === "visualizador" || td.querySelector("input")) return;
+  const originalHtml = td.innerHTML;
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.className = "inline-edit-input";
+  inp.value = rawVal || "";
+  td.innerHTML = "";
+  td.appendChild(inp);
+  inp.focus();
+  inp.select();
+
+  let finished = false;
+  const restore = () => { if (!finished) { finished = true; td.innerHTML = originalHtml; } };
+  const commit = async () => {
+    if (finished) return;
+    finished = true;
+    const newVal = inp.value.trim();
+    if (newVal === String(rawVal || "").trim()) {
+      td.innerHTML = originalHtml;
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/events/${id}/inline`, {
+        method: "PATCH",
+        body: JSON.stringify({ field, value: newVal }),
+      });
+      const idx = STATE.events.findIndex((e) => e.id === id);
+      if (idx >= 0 && res.event) STATE.events[idx] = res.event;
+      showToast("Alteração salva inline!", "success");
+      renderEventsGrid();
+    } catch (err) {
+      td.innerHTML = originalHtml;
+      showToast(err.message, "error");
+    }
+  };
+
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); commit(); }
+    else if (e.key === "Escape") { e.preventDefault(); restore(); }
+  });
+  inp.addEventListener("blur", commit);
+};
+
 function renderEventsGrid() {
   const f = STATE.colFilters;
   const fDate = normTxt(f.col_date);
@@ -626,9 +718,10 @@ function renderEventsGrid() {
   const fComp = normTxt(f.col_championship);
   const fSrc = normTxt(f.col_source);
 
-  const hasColFilter = Boolean(fDate || fBc || fTime || fHome || fAway || fComp || fSrc);
+  const hasColFilter = Boolean(fDate || fBc || fTime || fHome || fAway || fComp || fSrc || STATE.onlyPending);
 
   let rows = STATE.events.filter((ev) => {
+    if (STATE.onlyPending && ev.is_reviewed) return false;
     if (fDate && !normTxt(ev.event_date).includes(fDate) && !normTxt(ev.event_date_iso).includes(fDate)) return false;
     if (fBc && !normTxt(ev.broadcaster).includes(fBc)) return false;
     if (fTime && !normTxt(ev.event_time).includes(fTime)) return false;
@@ -667,19 +760,26 @@ function renderEventsGrid() {
   }
 
   const totalBase = STATE.events.length;
+  const revCount = STATE.events.filter((e) => e.is_reviewed).length;
   document.getElementById("tableCountBadge").textContent = hasColFilter
     ? `${rows.length} de ${totalBase} registro(s)`
     : `${totalBase} registro(s)`;
+  const revBadge = document.getElementById("reviewProgressBadge");
+  if (revBadge) {
+    const pct = totalBase > 0 ? Math.round((revCount / totalBase) * 100) : 0;
+    revBadge.textContent = `${revCount}/${totalBase} conferidos (${pct}%)`;
+  }
 
   const tbody = document.getElementById("eventsTableBody");
   const isViewer = STATE.user?.role === "visualizador";
 
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">${
+    tbody.innerHTML = `<tr><td colspan="9" class="empty-state">${
       hasColFilter
         ? "Nenhum evento corresponde aos filtros aplicados nas colunas. Clique no <strong>✕</strong> para limpar."
         : "Nenhum evento encontrado para o período/filtros selecionados. Clique em <strong>▶ Coletar Agora</strong> ou ajuste o período."
     }</td></tr>`;
+    updateBulkBar();
     return;
   }
 
@@ -692,22 +792,38 @@ function renderEventsGrid() {
     const srcCell = ev.source_url
       ? `<a href="${esc(ev.source_url)}" target="_blank" rel="noopener" style="color:#60a5fa; text-decoration:none;">${esc(ev.source_name || ev.source_slug || "Oficial")} ↗</a>`
       : esc(ev.source_name || "Oficial");
+
+    const confCnt = Number(ev.confirmed_count || 1);
+    let confTitle = "";
+    try { confTitle = (JSON.parse(ev.confirmed_sources || "[]") || []).join(" + "); } catch (_) {}
+    const confBadge = confCnt >= 2
+      ? ` <span class="badge badge-ok" title="Validação cruzada oficial: ${esc(confTitle)}">✓ ${confCnt} fontes</span>`
+      : "";
+
+    const revPill = ev.is_reviewed
+      ? `<span class="review-pill done" title="Clique para marcar como Pendente" onclick="${isViewer ? "" : `toggleEventReviewedQuick(${ev.id}, false)`}">✓ Conferido</span>`
+      : `<span class="review-pill pending" title="Clique para marcar como Conferido" onclick="${isViewer ? "" : `toggleEventReviewedQuick(${ev.id}, true)`}">⏳ Pendente</span>`;
+
     const actions = isViewer ? "—" : `
       <button class="btn btn-ghost btn-sm" onclick="openEditEvent(${ev.id})" title="Editar">✏️</button>
       <button class="btn btn-danger btn-sm" onclick="deleteEvent(${ev.id})" title="Excluir">🗑</button>
     `;
+    const chk = STATE.selectedIds.has(ev.id) ? "checked" : "";
+    const dbl = (fld, val) => isViewer ? "" : `class="editable-cell" ondblclick="startInlineEdit(this, ${ev.id}, '${fld}', '${esc(val)}')" title="Duplo clique para editar inline"`;
 
     return `<tr>
+      <td style="text-align:center;"><input type="checkbox" class="row-select-chk" data-id="${ev.id}" ${chk} onchange="toggleRowSelect(${ev.id}, this.checked)"></td>
       <td><strong>${esc(ev.event_date)}</strong></td>
-      <td><span class="badge badge-bc">${esc(ev.broadcaster)}</span></td>
-      <td><code>${esc(ev.event_time)}</code></td>
-      <td><strong>${esc(ev.home_team)}</strong></td>
-      <td>${awayDisplay}</td>
-      <td><span class="badge-prefix" style="background:${esc(pColor)}">${esc(ev.prefix_code)}</span>${esc(compBody)}</td>
-      <td style="font-size:11.5px; color:var(--text-muted);">${srcCell}</td>
+      <td ${dbl("broadcaster", ev.broadcaster)}><span class="badge badge-bc">${esc(ev.broadcaster)}</span></td>
+      <td ${dbl("event_time", ev.event_time)}><code>${esc(ev.event_time)}</code></td>
+      <td ${dbl("home_team", ev.home_team)}><strong>${esc(ev.home_team)}</strong></td>
+      <td ${dbl("away_team", ev.away_team || "")}>${awayDisplay}</td>
+      <td ${dbl("championship", ev.championship)}><span class="badge-prefix" style="background:${esc(pColor)}">${esc(ev.prefix_code)}</span>${esc(compBody)}</td>
+      <td style="font-size:11.5px; color:var(--text-muted);"><div style="display:flex; flex-direction:column; gap:3px;"><span>${srcCell}${confBadge}</span><span>${revPill}</span></div></td>
       <td style="white-space:nowrap;">${actions}</td>
     </tr>`;
   }).join("");
+  updateBulkBar();
 }
 
 async function loadEventsTable() {
@@ -788,12 +904,52 @@ window.deleteEvent = async function (id) {
   }
 };
 
-// --- Modal Coletar Agora ---
+// --- Modal Coletar Agora (Backfill + Monitor Visual do Robô) ---
+function startLiveBrowserPolling() {
+  stopLiveBrowserPolling();
+  const panel = document.getElementById("liveBrowserPanel");
+  if (panel) panel.classList.remove("hidden");
+  const poll = async () => {
+    try {
+      const f = await apiFetch("/api/browser/live-frame");
+      document.getElementById("liveBrowserStep").textContent = `${f.step || ""} ${f.timestamp ? `(${f.timestamp})` : ""}`;
+      document.getElementById("liveBrowserUrl").textContent = f.url || "";
+      const img = document.getElementById("liveBrowserImg");
+      if (f.screenshot_b64 && img) {
+        img.src = `data:image/jpeg;base64,${f.screenshot_b64}`;
+        img.classList.remove("hidden");
+      }
+    } catch (_) {}
+  };
+  poll();
+  STATE.liveScreenTimer = setInterval(poll, 1000);
+}
+
+function stopLiveBrowserPolling() {
+  if (STATE.liveScreenTimer) {
+    clearInterval(STATE.liveScreenTimer);
+    STATE.liveScreenTimer = null;
+  }
+}
+
+window.closeCollectModal = function () {
+  stopLiveBrowserPolling();
+  closeModal("modalCollect");
+};
+
 function openCollectModal() {
   const y = new Date(Date.now() - 86400000);
-  document.getElementById("collectTargetDate").value = STATE.dateFrom || fmtDateISO(y);
+  const defStart = STATE.dateFrom || fmtDateISO(y);
+  const defEnd = STATE.dateTo || defStart;
+  document.getElementById("collectTargetDate").value = defStart;
+  document.getElementById("collectTargetDateEnd").value = defEnd;
   document.getElementById("collectProgressArea").classList.add("hidden");
   document.getElementById("btnStartCollect").disabled = false;
+
+  // Se modo Headless está desligado, já ativa o Monitor Visual do Robô automaticamente!
+  const showLiveChk = document.getElementById("chkShowLiveScreen");
+  showLiveChk.checked = !STATE.headlessMode;
+  document.getElementById("liveBrowserPanel").classList.toggle("hidden", !showLiveChk.checked);
 
   const list = document.getElementById("collectSourcesChecklist");
   list.innerHTML = STATE.sources.map((s) => `
@@ -808,6 +964,7 @@ function openCollectModal() {
 
 async function startCollectionJob() {
   const targetDate = document.getElementById("collectTargetDate").value;
+  const targetDateEnd = document.getElementById("collectTargetDateEnd").value || targetDate;
   const slugs = Array.from(document.querySelectorAll(".collect-src-chk:checked")).map((c) => c.value);
   if (!slugs.length) {
     showToast("Selecione pelo menos uma fonte oficial.", "warning");
@@ -822,15 +979,20 @@ async function startCollectionJob() {
   document.getElementById("collectProgressPct").textContent = "10%";
   document.getElementById("collectProgressDetails").textContent = "";
 
+  if (document.getElementById("chkShowLiveScreen").checked || !STATE.headlessMode) {
+    startLiveBrowserPolling();
+  }
+
   try {
     const res = await apiFetch("/api/collect/run", {
       method: "POST",
-      body: JSON.stringify({ target_date: targetDate, source_slugs: slugs }),
+      body: JSON.stringify({ target_date: targetDate, target_date_end: targetDateEnd, source_slugs: slugs }),
     });
     pollCollectionJob(res.job_id);
   } catch (err) {
     showToast(err.message, "error");
     btn.disabled = false;
+    stopLiveBrowserPolling();
   }
 }
 
@@ -857,8 +1019,10 @@ async function pollCollectionJob(jobId) {
     if (job.status === "running") {
       setTimeout(() => pollCollectionJob(jobId), 900);
     } else {
+      stopLiveBrowserPolling();
       document.getElementById("btnStartCollect").disabled = false;
-      showToast(`Coleta #${jobId} finalizada: +${job.events_inserted} eventos inseridos!`, "success");
+      const crossMsg = job.cross_confirmed ? ` • ✓ ${job.cross_confirmed} confirmados cruzados` : "";
+      showToast(`Coleta #${jobId} finalizada: +${job.events_inserted} novos${crossMsg}!`, "success");
       refreshDashboard();
       loadSources();
     }
@@ -961,6 +1125,10 @@ async function loadSources() {
           <span>Latência: <strong>${s.last_latency_ms ?? 0}ms</strong></span>
         </div>
         ${s.last_error ? `<div style="font-size:11px; color:#fca5a5; background:rgba(239,68,68,0.1); padding:5px 8px; border-radius:6px;">${esc(s.last_error)}</div>` : ""}
+        ${s.draft_recipe_json ? `<div style="font-size:11.5px; color:#fde68a; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.4); padding:7px 9px; border-radius:6px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <span>🩺 Auto-Cura sugeriu nova receita (${s.draft_preview_count || 0} eventos)</span>
+          ${isViewer ? "" : `<button class="btn btn-success btn-sm" onclick="approveDraftRecipe(${s.id})">Aprovar 1-Clique</button>`}
+        </div>` : ""}
         ${isViewer ? "" : `<div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; padding-top:6px;">
           <button class="btn btn-cyan btn-sm" onclick="testSingleSource(${s.id})">▶ Testar</button>
           <button class="btn btn-ghost btn-sm" onclick="toggleSourceActive(${s.id}, ${s.is_active ? "false" : "true"})">${s.is_active ? "⏸ Pausar" : "▶ Ativar"}</button>
@@ -1094,6 +1262,18 @@ function renderLearnerResult(res) {
     apiBox.classList.add("hidden");
   }
 
+  // Screenshot visual capturado pelo Playwright no Site Learner
+  const shotBox = document.getElementById("learnerScreenshotBox");
+  const shotImg = document.getElementById("learnerScreenshotImg");
+  if (shotBox && shotImg) {
+    if (res.screenshot_b64) {
+      shotImg.src = `data:image/jpeg;base64,${res.screenshot_b64}`;
+      shotBox.classList.remove("hidden");
+    } else {
+      shotBox.classList.add("hidden");
+    }
+  }
+
   // Tabela de prévia
   const evs = res.preview_events || [];
   const tbody = document.getElementById("learnerPreviewBody");
@@ -1163,6 +1343,124 @@ function resetLearnerForm() {
   document.getElementById("learnerForceVisible").checked = false;
   document.getElementById("learnerResultBox").classList.add("hidden");
   document.getElementById("learnerRecipeEditorWrap").classList.add("hidden");
+}
+
+async function loadSiteTemplates() {
+  try {
+    const res = await apiFetch("/api/site-learner/templates");
+    STATE.siteTemplates = res.templates || [];
+    const bar = document.getElementById("learnerTemplatesBar");
+    if (!bar) return;
+    bar.innerHTML = STATE.siteTemplates.map((t) =>
+      `<button type="button" class="template-chip" onclick="applySiteTemplate('${esc(t.id)}')">⚡ ${esc(t.name)}</button>`
+    ).join("");
+  } catch (_) {}
+}
+
+window.applySiteTemplate = function (tid) {
+  const t = STATE.siteTemplates.find((x) => x.id === tid);
+  if (!t) return;
+  document.getElementById("learnerUrl").value = t.url;
+  document.getElementById("learnerName").value = t.name;
+  document.getElementById("learnerBroadcaster").value = t.default_broadcaster || "";
+  document.getElementById("learnerPrefix").value = t.default_prefix || "";
+  document.getElementById("learnerInstruction").value = t.instruction || "";
+  showToast(`Template '${t.name}' carregado! Clique em "Analisar e Aprender Site".`, "info");
+};
+
+window.approveDraftRecipe = async function (id) {
+  try {
+    const res = await apiFetch(`/api/sources/${id}/approve-draft`, { method: "POST" });
+    showToast(res.message || "Receita auto-curada aprovada!", "success");
+    loadSources();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+async function runBulkAction(action, extra = {}) {
+  const ids = Array.from(STATE.selectedIds);
+  if (!ids.length) return;
+  if (action === "delete" && !confirm(`Excluir permanentemente ${ids.length} evento(s) selecionado(s)?`)) return;
+  try {
+    const res = await apiFetch("/api/events/bulk", {
+      method: "POST",
+      body: JSON.stringify(Object.assign({ action, ids }, extra)),
+    });
+    showToast(`Ação em lote aplicada a ${res.affected} evento(s)!`, "success");
+    STATE.selectedIds.clear();
+    const selAll = document.getElementById("chkSelectAll");
+    if (selAll) selAll.checked = false;
+    updateBulkBar();
+    refreshDashboard();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function exportSelectedEventsExcel() {
+  const ids = Array.from(STATE.selectedIds);
+  if (!ids.length) return;
+  try {
+    const resp = await apiFetch("/api/export/excel-selected", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    });
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "Grade_Esportiva_Selecionados.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Exportados ${ids.length} eventos selecionados para Excel!`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function runImportHistoricalExcel() {
+  const inp = document.getElementById("importExcelFile");
+  if (!inp.files || !inp.files.length) {
+    showToast("Selecione um arquivo Pasta1.xlsx primeiro.", "warning");
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  const resBox = document.getElementById("importExcelResult");
+  try {
+    const res = await apiFetch("/api/import/excel", { method: "POST", body: fd });
+    resBox.classList.remove("hidden");
+    resBox.innerHTML = `✅ <strong>Importação concluída (${esc(res.sheet_name)}):</strong> +${res.imported} novos eventos importados • ${res.duplicates_skipped} duplicatas bloqueadas • ${res.invalid_rows} linha(s) ignorada(s).`;
+    showToast(`Importação concluída: +${res.imported} eventos no banco!`, "success");
+    refreshDashboard();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function openAuditTrailModal() {
+  openModal("modalAudit");
+  const tbody = document.getElementById("auditTableBody");
+  tbody.innerHTML = `<tr><td colspan="4" class="empty-state">Carregando trilha de auditoria...</td></tr>`;
+  try {
+    const res = await apiFetch("/api/audit/events?limit=80");
+    const list = res.audits || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-state">Nenhuma alteração manual registrada ainda.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map((a) => `<tr>
+      <td style="white-space:nowrap;"><code>${esc(a.created_at)}</code></td>
+      <td><strong>${esc(a.actor_username)}</strong></td>
+      <td><span class="badge badge-info">${esc(a.action)}</span></td>
+      <td>${esc(a.summary)}</td>
+    </tr>`).join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="4" class="empty-state">${esc(err.message)}</td></tr>`;
+  }
 }
 
 // --- Canais YouTube ---
@@ -1360,6 +1658,7 @@ async function saveSettingsBlock(payload, msg) {
   try {
     const res = await apiFetch("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     STATE.settings = res.settings;
+    STATE.headlessMode = !!res.settings.headless_mode;
     showToast(msg, "success");
     // Atualiza badges do topo imediatamente
     const hBadge = document.getElementById("navHeadlessBadge");
@@ -1585,6 +1884,52 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
   document.getElementById("btnClearColFilters")?.addEventListener("click", clearColumnFiltersAndSort);
+
+  // Workflow de conferência, seleção em lote, importação Excel, auditoria e monitor visual
+  document.getElementById("filterOnlyPending")?.addEventListener("change", (e) => {
+    STATE.onlyPending = !!e.target.checked;
+    renderEventsGrid();
+  });
+  document.getElementById("chkSelectAll")?.addEventListener("change", (e) => {
+    const checked = !!e.target.checked;
+    document.querySelectorAll(".row-select-chk").forEach((chk) => {
+      chk.checked = checked;
+      const id = Number(chk.dataset.id);
+      if (checked) STATE.selectedIds.add(id);
+      else STATE.selectedIds.delete(id);
+    });
+    updateBulkBar();
+  });
+  document.getElementById("btnBulkReview")?.addEventListener("click", () => runBulkAction("mark_reviewed"));
+  document.getElementById("btnBulkPending")?.addEventListener("click", () => runBulkAction("mark_pending"));
+  document.getElementById("btnBulkDelete")?.addEventListener("click", () => runBulkAction("delete"));
+  document.getElementById("btnBulkExport")?.addEventListener("click", exportSelectedEventsExcel);
+  document.getElementById("btnBulkEdit")?.addEventListener("click", () => {
+    document.getElementById("bulkNewBroadcaster").value = "";
+    document.getElementById("bulkNewPrefix").value = "";
+    document.getElementById("bulkNewChampionship").value = "";
+    openModal("modalBulkEdit");
+  });
+  document.getElementById("btnConfirmBulkEdit")?.addEventListener("click", async () => {
+    await runBulkAction("update_fields", {
+      broadcaster: document.getElementById("bulkNewBroadcaster").value.trim() || null,
+      prefix_code: document.getElementById("bulkNewPrefix").value.trim() || null,
+      championship: document.getElementById("bulkNewChampionship").value.trim() || null,
+    });
+    closeModal("modalBulkEdit");
+  });
+
+  document.getElementById("btnOpenImportExcel")?.addEventListener("click", () => {
+    document.getElementById("importExcelResult").classList.add("hidden");
+    openModal("modalImportExcel");
+  });
+  document.getElementById("btnRunImportExcel")?.addEventListener("click", runImportHistoricalExcel);
+  document.getElementById("btnOpenAuditModal")?.addEventListener("click", openAuditTrailModal);
+  document.getElementById("chkShowLiveScreen")?.addEventListener("change", (e) => {
+    const panel = document.getElementById("liveBrowserPanel");
+    if (e.target.checked) startLiveBrowserPolling();
+    else { stopLiveBrowserPolling(); panel?.classList.add("hidden"); }
+  });
 
   document.getElementById("btnOpenCollectModal").addEventListener("click", openCollectModal);
   document.getElementById("btnStartCollect").addEventListener("click", startCollectionJob);
