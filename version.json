@@ -1,8 +1,8 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "app_name": "GradeEsportiva - Central de Grade Esportiva",
   "release_date": "2026-12-01",
   "port": 8095,
   "commit_sha": "auto",
-  "description": "Calibração real Globo Agenda e CBF, Validação Cruzada (Selo Oficial), Coleta em Intervalo (Backfill), Importador Pasta1.xlsx, Ações em Lote + Conferência + Edição Inline + Auditoria, Templates 1-Clique, Auto-Cura Proativa e Monitor Visual do Robô ao vivo."
+  "description": "Radar de Descoberta Automática de Novas Fontes (Oficiais e Alternativas) todo dia às 10:00 BRT ou sob demanda, com aprovação em 1 clique para integrar na rotina de coleta."
 }

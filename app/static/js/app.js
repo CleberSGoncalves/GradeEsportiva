@@ -29,8 +29,10 @@ const STATE = {
   learnerLastResult: null,
   learnerEditSourceId: null,
   siteTemplates: [],
+  discoveryFilter: "pending",
   logTimer: null,
   liveScreenTimer: null,
+  discoveryTimer: null,
 };
 
 // --- Utilitários ---
@@ -179,6 +181,7 @@ function enterApp() {
     refreshDashboard();
     loadSources();
     loadSiteTemplates();
+    loadDiscoveredSources();
   });
   checkSystemUpdates(true);
 }
@@ -304,6 +307,7 @@ function switchTab(tabName) {
     stopLogPolling();
     loadSources();
     loadYoutubeChannels();
+    loadDiscoveredSources();
   } else if (tabName === "logs") {
     loadLogs();
     loadJobsHistory();
@@ -952,13 +956,15 @@ function openCollectModal() {
   document.getElementById("liveBrowserPanel").classList.toggle("hidden", !showLiveChk.checked);
 
   const list = document.getElementById("collectSourcesChecklist");
-  list.innerHTML = STATE.sources.map((s) => `
-    <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; cursor:pointer;">
+  list.innerHTML = STATE.sources.map((s) => {
+    const tagCls = s.is_builtin ? "badge-info" : (s.is_official ? "badge-ok" : "badge-warn");
+    const tagTxt = s.is_builtin ? "🏛️ Oficial Nativo" : (s.is_official ? "🏛️ Oficial Aprendido" : "🔀 Alternativa");
+    return `<label style="display:flex; align-items:center; gap:8px; font-size:12.5px; cursor:pointer;">
       <input type="checkbox" class="collect-src-chk" value="${esc(s.slug)}" ${s.is_active ? "checked" : ""}>
       <span>${esc(s.name)}</span>
-      <span class="badge ${s.is_builtin ? 'badge-info' : 'badge-ok'}" style="margin-left:auto;">${s.is_builtin ? 'Oficial Nativo' : 'Aprendido'}</span>
-    </label>
-  `).join("");
+      <span class="badge ${tagCls}" style="margin-left:auto;">${tagTxt}</span>
+    </label>`;
+  }).join("");
   openModal("modalCollect");
 }
 
@@ -1109,10 +1115,15 @@ async function loadSources() {
       else if (s.last_status === "warning") { badgeCls = "badge-warn"; badgeTxt = "▲ Atenção"; }
       else if (s.last_status === "error") { badgeCls = "badge-err"; badgeTxt = "✕ Erro"; }
 
+      const originBadge = s.is_builtin
+        ? `<span class="badge badge-info">🏛️ Oficial Nativo</span>`
+        : (s.is_official ? `<span class="badge badge-ok">🏛️ Oficial</span>` : `<span class="badge badge-warn">🔀 Alternativa</span>`);
+
       return `<div class="source-card ${s.is_active ? "" : "inactive"} ${s.needs_relearn ? "relearn" : ""}">
         <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
           <div>
             <strong style="color:#fff; font-size:13.5px;">${esc(s.name)}</strong>
+            <div style="margin:3px 0;">${originBadge}</div>
             <div style="font-size:11px; color:var(--text-muted); word-break:break-all;">${esc(s.url)}</div>
           </div>
           <span class="badge ${badgeCls}">${badgeTxt}</span>
@@ -1463,6 +1474,181 @@ async function openAuditTrailModal() {
   }
 }
 
+// --- Radar de Descoberta Automática de Novas Fontes (10:00 BRT) ---
+async function loadDiscoveredSources() {
+  try {
+    const res = await apiFetch(`/api/discovery/sources?status=${encodeURIComponent(STATE.discoveryFilter)}`);
+    const counts = res.counts || { pending: 0, approved: 0, rejected: 0 };
+    const sch = res.scheduler || {};
+    const radar = res.radar || {};
+
+    const pEl = document.getElementById("discCntPending");
+    const aEl = document.getElementById("discCntApproved");
+    const rEl = document.getElementById("discCntRejected");
+    if (pEl) pEl.textContent = String(counts.pending || 0);
+    if (aEl) aEl.textContent = String(counts.approved || 0);
+    if (rEl) rEl.textContent = String(counts.rejected || 0);
+
+    const navBadge = document.getElementById("navDiscoveryPendingBadge");
+    if (navBadge) {
+      navBadge.textContent = String(counts.pending || 0);
+      navBadge.classList.toggle("hidden", !(counts.pending > 0));
+    }
+
+    const schBadge = document.getElementById("discScheduleBadge");
+    if (schBadge) {
+      schBadge.textContent = sch.discovery_enabled
+        ? `⏰ Diário ${sch.discovery_time || "10:00"} BRT`
+        : "⏸ Radar automático pausado";
+    }
+
+    if (radar.running) {
+      showDiscoveryProgress(radar);
+      startDiscoveryPolling();
+    } else {
+      stopDiscoveryPolling();
+      document.getElementById("discProgressBox")?.classList.add("hidden");
+    }
+
+    const grid = document.getElementById("discoveryGrid");
+    if (!grid) return;
+    const items = res.items || [];
+    const isViewer = STATE.user?.role === "visualizador";
+
+    if (!items.length) {
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${
+        STATE.discoveryFilter === "pending"
+          ? "Nenhuma nova fonte pendente no momento. Clique em <strong>🔎 Buscar Novas Fontes Agora</strong> ou aguarde a rotina das 10:00 BRT."
+          : "Nenhum item nesta categoria."
+      }</div>`;
+      return;
+    }
+
+    grid.innerHTML = items.map((d) => {
+      const catBadge = d.category === "official"
+        ? `<span class="badge badge-ok">🏛️ Oficial</span>`
+        : `<span class="badge badge-warn">🔀 Alternativa</span>`;
+      const kindBadge = d.discovery_kind === "youtube_channel"
+        ? `<span class="badge badge-bc">▶️ Canal YouTube</span>`
+        : `<span class="badge badge-info">🌐 Site / API (${esc(d.strategy || "web")})</span>`;
+      const confBadge = `<span class="badge ${d.confidence >= 80 ? "badge-ok" : "badge-info"}">${d.confidence}% confiança</span>`;
+
+      const samples = d.sample_events || [];
+      const previewHtml = samples.length
+        ? `<details style="font-size:11.5px; margin-top:4px;">
+             <summary style="cursor:pointer; color:#93c5fd; font-weight:600;">👁️ Ver amostra capturada (${samples.length} evento(s))</summary>
+             <div style="margin-top:6px; background:rgba(6,9,17,0.8); padding:6px 8px; border-radius:6px; max-height:140px; overflow-y:auto;">
+               ${samples.slice(0, 5).map((e) => `<div style="border-bottom:1px solid rgba(255,255,255,0.05); padding:2px 0;">• <code>${esc(e.DATA || "")} ${esc(e.HORA || "")}</code> — <strong>${esc(e["TIME CASA"] || e.home_team || "")}</strong> ${e["TIME VISITANTE"] ? "x " + esc(e["TIME VISITANTE"]) : ""} (${esc(e.EMISSORA || "")})</div>`).join("")}
+             </div>
+           </details>`
+        : "";
+
+      let actionsHtml = "";
+      if (d.status === "pending" && !isViewer) {
+        actionsHtml = `<div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; padding-top:8px;">
+          <button class="btn btn-success btn-sm" onclick="approveDiscoveredSource(${d.id}, false)">✅ Autorizar (Alternativa)</button>
+          <button class="btn btn-primary btn-sm" onclick="approveDiscoveredSource(${d.id}, true)">🏛️ Autorizar (Oficial)</button>
+          <button class="btn btn-danger btn-sm" onclick="rejectDiscoveredSource(${d.id})">✕ Descartar</button>
+        </div>`;
+      } else if (d.status === "approved") {
+        actionsHtml = `<div style="font-size:11.5px; color:#34d399; margin-top:auto; padding-top:6px;">✅ Autorizada por <strong>${esc(d.reviewed_by)}</strong> em ${esc(d.reviewed_at)}</div>`;
+      } else if (d.status === "rejected") {
+        actionsHtml = `<div style="display:flex; justify-content:space-between; align-items:center; margin-top:auto; padding-top:6px; font-size:11.5px; color:var(--text-muted);">
+          <span>✕ Descartada por ${esc(d.reviewed_by)}</span>
+          ${isViewer ? "" : `<button class="btn btn-ghost btn-sm" onclick="approveDiscoveredSource(${d.id}, false)">Reativar</button>`}
+        </div>`;
+      }
+
+      return `<div class="source-card">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; flex-wrap:wrap;">
+          <strong style="color:#fff; font-size:13.5px;">${esc(d.name)}</strong>
+          ${confBadge}
+        </div>
+        <div style="display:flex; gap:5px; flex-wrap:wrap;">${catBadge}${kindBadge}${d.default_prefix ? `<span class="badge badge-bc">${esc(d.default_prefix)}</span>` : ""}</div>
+        <div style="font-size:11px; color:var(--text-muted); word-break:break-all;"><a href="${esc(d.url)}" target="_blank" rel="noopener" style="color:#60a5fa; text-decoration:none;">${esc(d.url)} ↗</a></div>
+        <p style="font-size:12px; color:var(--text-secondary);">${esc(d.reason)}</p>
+        ${previewHtml}
+        ${actionsHtml}
+      </div>`;
+    }).join("");
+  } catch (_) {}
+}
+
+function showDiscoveryProgress(radar) {
+  const box = document.getElementById("discProgressBox");
+  const txt = document.getElementById("discProgressText");
+  if (!box || !txt) return;
+  box.classList.remove("hidden");
+  txt.textContent = `⏳ ${radar.current_step || "Buscando novas fontes..."} (${radar.checked || 0} avaliadas • ${radar.new_found || 0} nova(s) encontrada(s))`;
+}
+
+function startDiscoveryPolling() {
+  stopDiscoveryPolling();
+  STATE.discoveryTimer = setInterval(async () => {
+    try {
+      const st = await apiFetch("/api/discovery/status");
+      if (st.running) {
+        showDiscoveryProgress(st);
+      } else {
+        stopDiscoveryPolling();
+        document.getElementById("discProgressBox")?.classList.add("hidden");
+        document.getElementById("btnRunDiscovery").disabled = false;
+        showToast(st.last_summary || "Radar de descoberta concluído!", "success");
+        loadDiscoveredSources();
+      }
+    } catch (_) {
+      stopDiscoveryPolling();
+    }
+  }, 1200);
+}
+
+function stopDiscoveryPolling() {
+  if (STATE.discoveryTimer) {
+    clearInterval(STATE.discoveryTimer);
+    STATE.discoveryTimer = null;
+  }
+}
+
+async function runDiscoveryNow() {
+  const btn = document.getElementById("btnRunDiscovery");
+  const focusQ = (document.getElementById("discFocusQuery")?.value || "").trim();
+  btn.disabled = true;
+  showDiscoveryProgress({ current_step: "Iniciando Radar de Descoberta...", checked: 0, new_found: 0 });
+  try {
+    await apiFetch("/api/discovery/run", { method: "POST", body: JSON.stringify({ focus_query: focusQ }) });
+    startDiscoveryPolling();
+  } catch (err) {
+    btn.disabled = false;
+    document.getElementById("discProgressBox")?.classList.add("hidden");
+    showToast(err.message, "error");
+  }
+}
+
+window.approveDiscoveredSource = async function (id, asOfficial) {
+  try {
+    const res = await apiFetch(`/api/discovery/${id}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ as_official: !!asOfficial }),
+    });
+    showToast(`Fonte '${res.name}' autorizada como ${asOfficial ? "Oficial" : "Alternativa"} e integrada à coleta!`, "success");
+    loadDiscoveredSources();
+    loadSources();
+    loadYoutubeChannels();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.rejectDiscoveredSource = async function (id) {
+  try {
+    await apiFetch(`/api/discovery/${id}/reject`, { method: "POST" });
+    showToast("Sugestão descartada (não será sugerida novamente).", "info");
+    loadDiscoveredSources();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
 // --- Canais YouTube ---
 async function loadYoutubeChannels() {
   try {
@@ -1601,6 +1787,10 @@ async function loadSettingsAll() {
     document.getElementById("cfgBlockAssets").checked = !!s.block_heavy_assets;
     document.getElementById("cfgScheduleEnabled").checked = !!s.schedule_enabled;
     document.getElementById("cfgScheduleTime").value = s.schedule_time || "09:00";
+    const dEn = document.getElementById("cfgDiscoveryEnabled");
+    const dTm = document.getElementById("cfgDiscoveryTime");
+    if (dEn) dEn.checked = s.discovery_enabled !== false;
+    if (dTm) dTm.value = s.discovery_time || "10:00";
     document.getElementById("cfgWindowDays").value = s.default_window_days ?? 1;
     document.getElementById("cfgTimeout").value = s.request_timeout_sec ?? 30;
     document.getElementById("cfgRetries").value = s.max_retries ?? 2;
@@ -1975,11 +2165,23 @@ document.addEventListener("DOMContentLoaded", () => {
       block_heavy_assets: document.getElementById("cfgBlockAssets").checked,
       schedule_enabled: document.getElementById("cfgScheduleEnabled").checked,
       schedule_time: document.getElementById("cfgScheduleTime").value || "09:00",
+      discovery_enabled: document.getElementById("cfgDiscoveryEnabled")?.checked ?? true,
+      discovery_time: document.getElementById("cfgDiscoveryTime")?.value || "10:00",
       default_window_days: parseInt(document.getElementById("cfgWindowDays").value || "1", 10),
       request_timeout_sec: parseInt(document.getElementById("cfgTimeout").value || "30", 10),
       max_retries: parseInt(document.getElementById("cfgRetries").value || "2", 10),
       user_agent: document.getElementById("cfgUserAgent").value.trim(),
     }, "Configurações do motor e agendamento salvas!");
+  });
+
+  // Radar de Descoberta de Novas Fontes
+  document.getElementById("btnRunDiscovery")?.addEventListener("click", runDiscoveryNow);
+  document.querySelectorAll(".disc-filter-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      STATE.discoveryFilter = b.dataset.dstatus;
+      document.querySelectorAll(".disc-filter-btn").forEach((x) => x.classList.toggle("active", x === b));
+      loadDiscoveredSources();
+    });
   });
 
   // Configurações: Excel Mestre

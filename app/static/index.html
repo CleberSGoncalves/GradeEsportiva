@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Central de Grade Esportiva — IBOPE Repucom</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=1.1.0">
+  <link rel="stylesheet" href="/static/css/style.css?v=1.2.0">
 </head>
 <body>
 
@@ -57,7 +57,7 @@
 
       <nav class="nav-tabs" role="tablist">
         <button class="nav-tab active" data-tab="dashboard">📊 Grade &amp; Visão Geral</button>
-        <button class="nav-tab" data-tab="sources">🌐 Fontes &amp; Site Learner</button>
+        <button class="nav-tab" data-tab="sources">🌐 Fontes &amp; Site Learner <span id="navDiscoveryPendingBadge" class="badge badge-warn hidden" style="margin-left:3px; padding:1px 6px; font-size:10px;">0</span></button>
         <button class="nav-tab" data-tab="logs">📜 Central de Logs</button>
         <button class="nav-tab" data-tab="settings">⚙️ Configurações</button>
       </nav>
@@ -340,10 +340,44 @@
           </div>
         </div>
 
+        <!-- RADAR DE DESCOBERTA AUTOMÁTICA DE NOVAS FONTES (10:00 BRT) -->
+        <div class="card" style="border-color:rgba(6,182,212,0.38);">
+          <div class="card-header">
+            <div>
+              <div class="card-title">
+                📡 Radar de Descoberta de Novas Fontes (Oficiais &amp; Alternativas)
+                <span id="discScheduleBadge" class="badge badge-info">⏰ Diário 10:00 BRT</span>
+              </div>
+              <p style="font-size:12px; color:var(--text-muted); margin-top:3px;">
+                Busca automaticamente (todo dia às 10h ou sob demanda) novos canais YouTube, feeds JSON e portais alternativos de grade esportiva. Somente fontes <strong>autorizadas por você</strong> entram na rotina de coleta.
+              </p>
+            </div>
+            <div class="action-group">
+              <input type="text" id="discFocusQuery" placeholder="Foco opcional (ex: vôlei, tênis, auto)..." style="min-width:210px;">
+              <button id="btnRunDiscovery" class="btn btn-cyan">🔎 Buscar Novas Fontes Agora</button>
+            </div>
+          </div>
+
+          <div id="discProgressBox" class="hidden" style="margin-bottom:12px; padding:10px 12px; border-radius:8px; background:rgba(6,182,212,0.1); border:1px solid rgba(6,182,212,0.35); font-size:12px; color:#67e8f9;">
+            <span id="discProgressText">⏳ Explorando e validando novas fontes...</span>
+          </div>
+
+          <div class="action-group" style="margin-bottom:12px;">
+            <button class="preset-btn disc-filter-btn active" data-dstatus="pending">⏳ Pendentes (<span id="discCntPending">0</span>)</button>
+            <button class="preset-btn disc-filter-btn" data-dstatus="approved">✅ Aprovadas (<span id="discCntApproved">0</span>)</button>
+            <button class="preset-btn disc-filter-btn" data-dstatus="rejected">✕ Descartadas (<span id="discCntRejected">0</span>)</button>
+            <button class="preset-btn disc-filter-btn" data-dstatus="all">Todas</button>
+          </div>
+
+          <div id="discoveryGrid" class="sources-grid">
+            <div class="empty-state">Carregando sugestões do Radar...</div>
+          </div>
+        </div>
+
         <!-- CATÁLOGO DE FONTES OFICIAIS -->
         <div class="card">
           <div class="card-header">
-            <div class="card-title">🛰️ Fontes Oficiais Ativas e Aprendidas</div>
+            <div class="card-title">🛰️ Fontes Ativas na Coleta (Oficiais &amp; Alternativas Aprovadas)</div>
             <button id="btnRefreshSources" class="btn btn-ghost btn-sm">↻ Atualizar</button>
           </div>
           <div id="sourcesGrid" class="sources-grid"></div>
@@ -487,10 +521,25 @@
                 </label>
               </div>
 
+              <div class="switch-row">
+                <div>
+                  <strong style="color:#fff;">📡 Radar Diário de Descoberta de Novas Fontes</strong>
+                  <div style="font-size:12px; color:var(--text-muted);">Busca automaticamente novos canais e portais oficiais/alternativos todo dia (padrão 10:00 BRT) para sua aprovação.</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfgDiscoveryEnabled" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
               <div class="form-row">
                 <div class="form-group">
                   <label for="cfgScheduleTime">Horário da Coleta Diária (BRT)</label>
                   <input type="time" id="cfgScheduleTime" value="09:00">
+                </div>
+                <div class="form-group">
+                  <label for="cfgDiscoveryTime">Horário do Radar de Fontes (BRT)</label>
+                  <input type="time" id="cfgDiscoveryTime" value="10:00">
                 </div>
                 <div class="form-group">
                   <label for="cfgWindowDays">Janela Padrão (dias atrás — D-1 = 1)</label>
@@ -983,6 +1032,6 @@
   <!-- TOASTS -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/app.js?v=1.1.0"></script>
+  <script src="/static/js/app.js?v=1.2.0"></script>
 </body>
 </html>

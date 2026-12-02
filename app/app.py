@@ -54,6 +54,10 @@ from app.collectors.orchestrator import (
     start_collection_async, run_collection_sync, get_live_job_status, default_target_date_iso,
 )
 from app.site_learner import learn_site, OFFICIAL_SITE_TEMPLATES
+from app.source_discovery import (
+    list_discovered_sources, get_discovery_status, run_source_discovery_sync,
+    start_source_discovery_async, approve_discovered_source, reject_discovered_source,
+)
 from app.scheduler_service import start_scheduler, stop_scheduler, reconfigure_scheduler, get_scheduler_status
 from app.log_manager import setup_logging, get_logger, read_logs, clear_logs
 from app.updater import (
@@ -1138,6 +1142,49 @@ def api_test_source(source_id: int, body: Dict[str, Any] = {}, user: Dict[str, A
 @app.get("/api/site-learner/templates")
 def api_site_learner_templates(user: Dict[str, Any] = Depends(get_current_user)):
     return {"success": True, "templates": OFFICIAL_SITE_TEMPLATES}
+
+
+# --- Radar de Descoberta Automática de Novas Fontes (Diário 10:00 BRT) ---
+
+@app.get("/api/discovery/sources")
+def api_discovery_list(
+    status: str = Query(default="pending"),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    data = list_discovered_sources(status_filter=status)
+    return {"success": True, **data, "radar": get_discovery_status(), "scheduler": get_scheduler_status()}
+
+
+@app.get("/api/discovery/status")
+def api_discovery_status(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"success": True, **get_discovery_status()}
+
+
+@app.post("/api/discovery/run")
+def api_discovery_run(body: Dict[str, Any] = {}, user: Dict[str, Any] = Depends(require_operator)):
+    focus_q = str(body.get("focus_query") or "").strip()
+    if body.get("sync"):
+        st = run_source_discovery_sync(triggered_by=user["username"], focus_query=focus_q)
+        return {"success": True, **st}
+    st = start_source_discovery_async(triggered_by=user["username"], focus_query=focus_q)
+    return {"success": True, **st}
+
+
+@app.post("/api/discovery/{disc_id}/approve")
+def api_discovery_approve(disc_id: int, body: Dict[str, Any] = {}, user: Dict[str, Any] = Depends(require_operator)):
+    as_official = bool(body.get("as_official", False))
+    try:
+        return approve_discovered_source(disc_id, as_official=as_official, actor=user["username"])
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/discovery/{disc_id}/reject")
+def api_discovery_reject(disc_id: int, user: Dict[str, Any] = Depends(require_operator)):
+    ok = reject_discovered_source(disc_id, actor=user["username"])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Sugestão não encontrada.")
+    return {"success": True}
 
 
 @app.post("/api/sources/{source_id}/approve-draft")

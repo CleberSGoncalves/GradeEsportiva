@@ -24,6 +24,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     ),
     "schedule_enabled": True,
     "schedule_time": "09:00",           # Diariamente às 09:00 BRT
+    "discovery_enabled": True,          # Radar diário de descoberta de novas fontes
+    "discovery_time": "10:00",          # Diariamente às 10:00 BRT
     "default_window_days": 1,           # D-1
     "excel_master_path": "",            # Caminho opcional da Pasta1.xlsx
     "excel_auto_append": False,         # Auto-append após coleta agendada das 09:00
@@ -368,6 +370,31 @@ def init_database() -> None:
             )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON event_audit_log(created_at DESC)")
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS discovered_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug_key TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                channel_id TEXT DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'alternative', -- official | alternative
+                discovery_kind TEXT NOT NULL DEFAULT 'web_site', -- web_site | youtube_channel
+                default_broadcaster TEXT DEFAULT '',
+                default_prefix TEXT DEFAULT '',
+                strategy TEXT DEFAULT '',
+                recipe_json TEXT DEFAULT '{}',
+                confidence INTEGER DEFAULT 0,
+                sample_events_count INTEGER DEFAULT 0,
+                sample_events_json TEXT DEFAULT '[]',
+                reason TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending', -- pending | approved | rejected
+                discovered_at TEXT NOT NULL,
+                reviewed_by TEXT DEFAULT '',
+                reviewed_at TEXT DEFAULT ''
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_discovered_status ON discovered_sources(status)")
 
         # Migrações seguras de colunas novas para bancos já existentes (v1.0 -> v1.1)
         _ensure_column(cur, "events", "confirmed_sources", "TEXT NOT NULL DEFAULT '[]'")

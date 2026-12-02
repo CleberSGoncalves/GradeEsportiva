@@ -165,9 +165,11 @@ def test_e2e_dashboard_full_flow(live_server_url):
             page.wait_for_selector("#liveBrowserPanel:not(.hidden)", timeout=4000)
             page.locator("#modalCollect button:has-text('Fechar')").click()
 
-            # 4. Aba 2: Fontes & Site Learner Studio (Templates 1-Clique + aprendizado real)
+            # 4. Aba 2: Fontes & Site Learner Studio (Radar 10h + Templates 1-Clique + aprendizado real)
             page.click("button[data-tab='sources']")
             page.wait_for_selector("#tab-sources:not(.hidden)")
+            assert "10:00" in page.locator("#discScheduleBadge").inner_text()
+            assert page.locator("#btnRunDiscovery").is_visible()
             page.wait_for_selector(".template-chip", timeout=5000)
             page.locator(".template-chip").first.click()
             assert page.locator("#learnerUrl").input_value().startswith("http")
