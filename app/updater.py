@@ -80,13 +80,14 @@ def _decrypt_embedded_token() -> str:
 
 
 def get_github_token() -> str:
+    emb = _decrypt_embedded_token()
     tok = get_secret("github_token", env_var="GITHUB_TOKEN")
-    if tok:
+    if tok and not (GITHUB_REPO.lower().startswith("kimsuportecaptacao/") and tok.startswith("gho_")):
         return tok
     if TOKEN_FILE.is_file():
         try:
             t = TOKEN_FILE.read_text(encoding="utf-8").strip()
-            if t:
+            if t and not (GITHUB_REPO.lower().startswith("kimsuportecaptacao/") and t.startswith("gho_")):
                 return t
         except Exception:
             pass
@@ -94,11 +95,11 @@ def get_github_token() -> str:
     if sibling_tok.is_file():
         try:
             t = sibling_tok.read_text(encoding="utf-8").strip()
-            if t:
+            if t and not (GITHUB_REPO.lower().startswith("kimsuportecaptacao/") and t.startswith("gho_")):
                 return t
         except Exception:
             pass
-    return _decrypt_embedded_token()
+    return emb
 
 
 def set_github_token(token: str) -> None:
