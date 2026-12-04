@@ -195,7 +195,7 @@ async function checkSystemUpdates(silent = false) {
   const applyBtn = document.getElementById("btnApplyUpdate");
 
   if (!silent && banner) {
-    banner.innerHTML = `⏳ Consultando repositório <code>CleberSGoncalves/GradeEsportiva</code> no GitHub...`;
+    banner.innerHTML = `⏳ Consultando repositório <code>kimsuportecaptacao/GradeEsportiva</code> no GitHub...`;
   }
 
   try {

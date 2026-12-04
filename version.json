@@ -1,8 +1,8 @@
 {
-  "version": "1.2.3",
+  "version": "1.2.4",
   "app_name": "GradeEsportiva - Central de Grade Esportiva",
-  "release_date": "2026-12-02",
+  "release_date": "2026-12-04",
   "port": 8095,
   "commit_sha": "auto",
-  "description": "Auto-update remoto confiável (espelho Monitor_Servicos com delayed restart + codeload), correção de travamento Excel em planilhas grandes + barra de progresso de exportação, tela padrão de API no Monitor Visual (sem 404 ESPN) e blindagem total contra entrevistas/debates."
+  "description": "v1.2.4 - Migração oficial do repositório para conta corporativa privada kimsuportecaptacao com autenticação automática via token cifrado no Auto-Updater."
 }

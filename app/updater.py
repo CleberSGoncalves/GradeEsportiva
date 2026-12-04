@@ -34,13 +34,15 @@ logger = get_logger("Updater")
 VERSION_FILE = PROJECT_ROOT / "version.json"
 TOKEN_FILE = PROJECT_ROOT / "github_token.txt"
 
-GITHUB_REPO = os.environ.get("GRADE_GITHUB_REPO", "CleberSGoncalves/GradeEsportiva")
+GITHUB_REPO = os.environ.get("GRADE_GITHUB_REPO", "kimsuportecaptacao/GradeEsportiva")
 GITHUB_BRANCH = os.environ.get("GRADE_GITHUB_BRANCH", "main")
 GITHUB_COMMIT_API = f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
 GITHUB_VERSION_API = f"https://api.github.com/repos/{GITHUB_REPO}/contents/version.json?ref={GITHUB_BRANCH}"
 GITHUB_RAW_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/version.json"
 GITHUB_ZIPBALL_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/zipball/{GITHUB_BRANCH}"
 GITHUB_CODELOAD_ZIP_URL = f"https://codeload.github.com/{GITHUB_REPO}/zip/refs/heads/{GITHUB_BRANCH}"
+
+RAW_UPDATER_GH_TOKEN = "ENC:1f2h+fijmDDiCjECW9J1Xar+G5SLnK2GhKYpJhnIoO2wg1cRFwKECoezw8upJVGk2soSimBXE4dD5I3zRy8Krg=="
 
 SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
@@ -59,6 +61,22 @@ PROTECTED_PARTS = {
     "temp_update.zip",
     "temp_update_extracted",
 }
+
+
+def _decrypt_embedded_token() -> str:
+    try:
+        if not RAW_UPDATER_GH_TOKEN.startswith("ENC:"):
+            return ""
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.backends import default_backend
+        raw_bytes = base64.b64decode(RAW_UPDATER_GH_TOKEN[4:])
+        key = b"DNA_MONITOR_FLEET_SEC_2026_ADGBL"
+        cipher = Cipher(algorithms.AES(key), modes.CBC(raw_bytes[:16]), backend=default_backend())
+        dec = cipher.decryptor()
+        out = dec.update(raw_bytes[16:]) + dec.finalize()
+        return out[:-out[-1]].decode("utf-8")
+    except Exception:
+        return ""
 
 
 def get_github_token() -> str:
@@ -80,7 +98,7 @@ def get_github_token() -> str:
                 return t
         except Exception:
             pass
-    return ""
+    return _decrypt_embedded_token()
 
 
 def set_github_token(token: str) -> None:
@@ -182,7 +200,7 @@ def _fetch_remote_version_tag(headers: Dict[str, str], ref: Optional[str] = None
     target_ref = ref or GITHUB_BRANCH
     raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{target_ref}/version.json"
     try:
-        r_raw = _http_get_resilient(raw_url, headers={"User-Agent": "GradeEsportiva-Updater"}, timeout=8)
+        r_raw = _http_get_resilient(raw_url, headers=headers, timeout=8)
         if r_raw.status_code == 200:
             v = str(r_raw.json().get("version") or "").strip()
             if v:
@@ -352,7 +370,7 @@ def apply_update() -> Dict[str, Any]:
     try:
         downloaded = False
         last_err = ""
-        for zip_url in (GITHUB_CODELOAD_ZIP_URL, GITHUB_ZIPBALL_API_URL):
+        for zip_url in (GITHUB_ZIPBALL_API_URL, GITHUB_CODELOAD_ZIP_URL):
             try:
                 resp = _http_get_resilient(zip_url, headers=_auth_headers(), timeout=45, stream=True)
                 if resp.status_code == 200:
